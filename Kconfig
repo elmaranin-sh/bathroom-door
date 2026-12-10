@@ -1,0 +1,3 @@
+mainmenu "Bathroom door contact"
+
+source "Kconfig.zephyr"

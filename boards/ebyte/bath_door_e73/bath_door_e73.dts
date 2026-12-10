@@ -1,0 +1,62 @@
+/dts-v1/;
+#include <nordic/nrf52840_qiaa.dtsi>
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/ {
+	model = "Bathroom door E73-2G4M08S1C";
+	compatible = "ebyte,bath-door-e73";
+	chosen {
+		zephyr,sram = &sram0;
+		zephyr,flash = &flash0;
+		zephyr,code-partition = &slot0_partition;
+		zephyr,ieee802154 = &ieee802154;
+		ncs,zigbee-timer = &timer2;
+	};
+	zephyr,user {
+		contact-gpios = <&gpio0 12 GPIO_ACTIVE_LOW>;
+	};
+};
+
+&gpio0 {
+	status = "okay";
+	sense-edge-mask = <(1 << 12)>;
+};
+&gpiote { status = "okay"; };
+&ieee802154 { status = "okay"; };
+&timer2 { status = "okay"; };
+
+&flash0 {
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		boot_partition: partition@0 {
+			label = "mcuboot";
+			reg = <0x00000 0x10000>;
+		};
+		slot0_partition: partition@10000 {
+			label = "image-0";
+			reg = <0x10000 0x70000>;
+		};
+		slot1_partition: partition@80000 {
+			label = "image-1";
+			reg = <0x80000 0x6f000>;
+		};
+		hw_unique_key_partition: partition@ef000 {
+			label = "hw-unique-key";
+			reg = <0xef000 0x1000>;
+		};
+		zboss_nvram: partition@f0000 {
+			label = "zboss-nvram";
+			reg = <0xf0000 0x8000>;
+		};
+		zboss_product_config: partition@f8000 {
+			label = "zboss-product-config";
+			reg = <0xf8000 0x1000>;
+		};
+		storage_partition: partition@f9000 {
+			label = "storage";
+			reg = <0xf9000 0x7000>;
+		};
+	};
+};

@@ -1,0 +1,6 @@
+board:
+  name: bath_door_e73
+  full_name: Bathroom door E73-2G4M08S1C
+  vendor: ebyte
+  socs:
+    - name: nrf52840

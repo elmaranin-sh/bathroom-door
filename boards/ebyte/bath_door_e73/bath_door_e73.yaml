@@ -1,0 +1,11 @@
+identifier: bath_door_e73/nrf52840
+name: Bathroom door E73-2G4M08S1C
+type: mcu
+arch: arm
+ram: 256
+flash: 1024
+toolchain:
+  - zephyr
+supported:
+  - gpio
+  - ieee802154
