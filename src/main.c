@@ -1,5 +1,7 @@
 #include <zephyr/dfu/mcuboot.h>
+#include <zephyr/drivers/adc.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/input/input.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/reboot.h>
 #include <zboss_api.h>
@@ -11,14 +13,19 @@
 #define SERVER ZB_ZCL_CLUSTER_SERVER_ROLE
 
 static const struct gpio_dt_spec contact = GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), contact_gpios);
+static const struct adc_dt_spec supply = ADC_DT_SPEC_GET(DT_PATH(zephyr_user));
 static struct gpio_callback contact_irq;
 static atomic_t stack_ready;
+static zb_bufid_t deferred_start;
+static bool resetting;
+static bool wait_for_pairing;
 static zb_uint8_t zcl_version = ZB_ZCL_VERSION, power_source = 3;
 static zb_char_t manufacturer[] = "\x03" "DIY";
 static zb_char_t model[] = "\x0c" "BathDoor-E73";
 static zb_char_t firmware[17];
 static zb_bool_t closed, out_of_service;
 static zb_uint8_t status_flags;
+static zb_uint8_t battery_voltage = ZB_ZCL_POWER_CONFIG_BATTERY_VOLTAGE_INVALID;
 
 ZB_ZCL_START_DECLARE_ATTRIB_LIST(basic_attrs)
 	ZB_ZCL_SET_ATTR_DESC(ZB_ZCL_ATTR_BASIC_ZCL_VERSION_ID, &zcl_version)
@@ -29,18 +36,25 @@ ZB_ZCL_START_DECLARE_ATTRIB_LIST(basic_attrs)
 ZB_ZCL_FINISH_DECLARE_ATTRIB_LIST;
 
 ZB_ZCL_DECLARE_BINARY_INPUT_ATTRIB_LIST(input_attrs, &out_of_service, &closed, &status_flags);
+ZB_ZCL_START_DECLARE_ATTRIB_LIST(power_attrs)
+	{ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, ZB_ZCL_ATTR_TYPE_U8,
+	 ZB_ZCL_ATTR_ACCESS_READ_ONLY | ZB_ZCL_ATTR_ACCESS_REPORTING,
+	 ZB_ZCL_NON_MANUFACTURER_SPECIFIC, &battery_voltage},
+ZB_ZCL_FINISH_DECLARE_ATTRIB_LIST;
 static zb_zcl_cluster_desc_t clusters[] = {
 	ZB_ZCL_CLUSTER_DESC(ZB_ZCL_CLUSTER_ID_BASIC, ARRAY_SIZE(basic_attrs), basic_attrs,
 			    SERVER, ZB_ZCL_MANUF_CODE_INVALID),
 	ZB_ZCL_CLUSTER_DESC(ZB_ZCL_CLUSTER_ID_BINARY_INPUT, ARRAY_SIZE(input_attrs), input_attrs,
 			    SERVER, ZB_ZCL_MANUF_CODE_INVALID),
+	ZB_ZCL_CLUSTER_DESC(ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ARRAY_SIZE(power_attrs), power_attrs,
+			    SERVER, ZB_ZCL_MANUF_CODE_INVALID),
 };
-ZB_DECLARE_SIMPLE_DESC(2, 0);
-static ZB_AF_SIMPLE_DESC_TYPE(2, 0) desc = {
-	CONTACT_EP, ZB_AF_HA_PROFILE_ID, ZB_HA_SIMPLE_SENSOR_DEVICE_ID, 0, 0, 2, 0,
-	{ZB_ZCL_CLUSTER_ID_BASIC, ZB_ZCL_CLUSTER_ID_BINARY_INPUT}
+ZB_DECLARE_SIMPLE_DESC(3, 0);
+static ZB_AF_SIMPLE_DESC_TYPE(3, 0) desc = {
+	CONTACT_EP, ZB_AF_HA_PROFILE_ID, ZB_HA_SIMPLE_SENSOR_DEVICE_ID, 0, 0, 3, 0,
+	{ZB_ZCL_CLUSTER_ID_BASIC, ZB_ZCL_CLUSTER_ID_BINARY_INPUT, ZB_ZCL_CLUSTER_ID_POWER_CONFIG}
 };
-ZBOSS_DEVICE_DECLARE_REPORTING_CTX(reports, 2);
+ZBOSS_DEVICE_DECLARE_REPORTING_CTX(reports, ZB_ZCL_BINARY_INPUT_REPORT_ATTR_COUNT + 1);
 ZB_AF_DECLARE_ENDPOINT_DESC(contact_ep, CONTACT_EP, ZB_AF_HA_PROFILE_ID, 0, NULL,
 	ARRAY_SIZE(clusters), clusters, (zb_af_simple_desc_1_1_t *)&desc,
 	ARRAY_SIZE(reports), reports, 0, NULL);
@@ -72,6 +86,86 @@ static void contact_changed(const struct device *dev, struct gpio_callback *cb, 
 	k_work_reschedule(&contact_work, K_MSEC(10));
 }
 
+static void queue_voltage(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(voltage_work, queue_voltage);
+
+static void sample_voltage(zb_cb_param_t unused)
+{
+	if (!ZB_JOINED()) {
+		return;
+	}
+
+	int16_t raw;
+	struct adc_sequence seq = {.buffer = &raw, .buffer_size = sizeof(raw)};
+
+	if (adc_sequence_init_dt(&supply, &seq) == 0 && adc_read_dt(&supply, &seq) == 0) {
+		int32_t mv = raw;
+		if (adc_raw_to_millivolts_dt(&supply, &mv) == 0 && mv > 0) {
+			zb_uint8_t value = DIV_ROUND_CLOSEST(mv, 100);
+			ZB_ZCL_SET_ATTRIBUTE(CONTACT_EP, ZB_ZCL_CLUSTER_ID_POWER_CONFIG, SERVER,
+				ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &value, ZB_FALSE);
+		}
+	}
+	k_work_reschedule(&voltage_work, K_HOURS(1));
+}
+
+static void queue_voltage(struct k_work *work)
+{
+	if (zigbee_schedule_callback(sample_voltage, 0) != RET_OK) {
+		k_work_reschedule(&voltage_work, K_MSEC(50));
+	}
+}
+
+static void button_action(zb_cb_param_t reset)
+{
+	if (resetting) {
+		return;
+	}
+	if (deferred_start) {
+		if (!reset) {
+			zigbee_default_signal_handler(deferred_start);
+			zb_buf_free(deferred_start);
+			deferred_start = 0;
+		}
+	} else if (reset) {
+		resetting = true;
+		zigbee_network_rejoin_abort();
+		zb_bdb_reset_via_local_action(0);
+	} else if (!ZB_JOINED()) {
+		wait_for_pairing = false;
+		if (zb_bdb_is_factory_new()) {
+			if (bdb_start_top_level_commissioning(ZB_BDB_NETWORK_STEERING_ONLY)) {
+				zigbee_network_join_commissioning_set_active(true);
+			}
+		} else {
+			user_input_indicate();
+		}
+	}
+}
+
+static void queue_button(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(join_work, queue_button);
+static K_WORK_DELAYABLE_DEFINE(reset_work, queue_button);
+
+static void queue_button(struct k_work *work)
+{
+	struct k_work_delayable *request = k_work_delayable_from_work(work);
+	if (!atomic_get(&stack_ready) ||
+	    zigbee_schedule_callback(button_action, request == &reset_work) != RET_OK) {
+		k_work_reschedule(request, K_MSEC(50));
+	}
+}
+
+static void button_event(struct input_event *event, void *user_data)
+{
+	if (event->value) {
+		k_work_reschedule(event->code == INPUT_KEY_CONNECT ? &join_work : &reset_work,
+				  K_NO_WAIT);
+	}
+}
+
+INPUT_CALLBACK_DEFINE(DEVICE_DT_GET(DT_NODELABEL(button_gestures)), button_event, NULL);
+
 static void ota_event(const struct zigbee_fota_evt *event)
 {
 	if (event->id == ZIGBEE_FOTA_EVT_FINISHED) {
@@ -98,13 +192,34 @@ void zboss_signal_handler(zb_cb_param_t param)
 	zb_ret_t result = ZB_GET_APP_SIGNAL_STATUS(buf);
 
 	zigbee_fota_signal_handler(buf);
-	zigbee_default_signal_handler(buf);
-	if (result == RET_OK && (sig == ZB_BDB_SIGNAL_DEVICE_FIRST_START ||
-	    sig == ZB_BDB_SIGNAL_DEVICE_REBOOT || sig == ZB_BDB_SIGNAL_STEERING)) {
+	if (sig == ZB_ZDO_SIGNAL_SKIP_STARTUP) {
 		atomic_set(&stack_ready, 1);
+		if (zb_bdb_is_factory_new()) {
+			/* The first tap resumes startup and releases this signal buffer. */
+			deferred_start = buf;
+			return;
+		}
+	}
+	bool reset_leave = sig == ZB_ZDO_SIGNAL_LEAVE && result == RET_OK &&
+		ZB_ZDO_SIGNAL_GET_PARAMS(header, zb_zdo_signal_leave_params_t)->leave_type ==
+		ZB_NWK_LEAVE_TYPE_RESET;
+	if (sig == ZB_ZDO_SIGNAL_LEAVE && (resetting || reset_leave)) {
+		resetting = false;
+		wait_for_pairing = result == RET_OK;
+		zigbee_network_rejoin_abort();
+		k_work_cancel_delayable(&voltage_work);
+	} else if ((!resetting && !wait_for_pairing) || sig == ZB_COMMON_SIGNAL_CAN_SLEEP) {
+		zigbee_default_signal_handler(buf);
+	}
+	if (result == RET_OK && (sig == ZB_BDB_SIGNAL_DEVICE_FIRST_START ||
+	    sig == ZB_BDB_SIGNAL_DEVICE_REBOOT || sig == ZB_BDB_SIGNAL_TC_REJOIN_DONE ||
+	    sig == ZB_BDB_SIGNAL_STEERING)) {
 		read_contact(0);
-		if (ZB_JOINED() && !boot_is_img_confirmed()) {
-			boot_write_img_confirmed();
+		if (ZB_JOINED()) {
+			sample_voltage(0);
+			if (!boot_is_img_confirmed()) {
+				boot_write_img_confirmed();
+			}
 		}
 	}
 	if (buf) {
@@ -114,6 +229,10 @@ void zboss_signal_handler(zb_cb_param_t param)
 
 int main(void)
 {
+	if (!adc_is_ready_dt(&supply) || adc_channel_setup_dt(&supply) < 0 ||
+	    !device_is_ready(DEVICE_DT_GET(DT_NODELABEL(button_gestures)))) {
+		return -ENODEV;
+	}
 	if (!gpio_is_ready_dt(&contact) || gpio_pin_configure_dt(&contact, GPIO_INPUT) < 0) {
 		return -ENODEV;
 	}
@@ -134,7 +253,6 @@ int main(void)
 	zigbee_fota_init(ota_event);
 	ZB_ZCL_REGISTER_DEVICE_CB(device_command);
 	zigbee_configure_sleepy_behavior(true);
-	zb_zdo_pim_set_long_poll_interval(1000);
 	zigbee_enable();
 	return 0;
 }
