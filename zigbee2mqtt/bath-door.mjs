@@ -14,7 +14,8 @@ export default {
             reporting: {min: 0, max: 3600, change: 1},
         }),
         battery({
-            percentage: false, percentageReporting: false,
+            percentage: true, percentageReporting: false,
+            voltageToPercentage: "3V_2100",
             voltage: true, voltageReporting: true,
             voltageReportingConfig: {min: 60, max: 21600, change: 1},
         }),

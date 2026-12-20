@@ -4,7 +4,9 @@
 
 1. In Zigbee2MQTT's `configuration.yaml`, set `enable_external_js: true` under `advanced`.
 2. Create an `external_converters` folder next to that file and copy `bath-door.mjs` into it. Restart Zigbee2MQTT. [Device converter](../zigbee2mqtt/bath-door.mjs) · [Zigbee2MQTT converter guide](https://www.zigbee2mqtt.io/advanced/more/external_converters.html)
-3. If the sensor is already paired, open its device page and run **Reconfigure**. Check **Exposes** for `contact` and `voltage`. A generated definition can show `binary_input` and fail to configure `batteryPercentageRemaining` because the sensor reports battery voltage.
+3. If the sensor is already paired, open its device page and run **Reconfigure**. Check **Exposes** for `contact`, `voltage` and `battery`. The **Battery level** column updates when Zigbee2MQTT receives a fresh voltage reading. No firmware update or re-pairing is needed.
+
+If you see `binary_input` or an error configuring `batteryPercentageRemaining`, check that Zigbee2MQTT loaded `bath-door.mjs`. The sensor reports voltage only.
 
 ## Join Zigbee2MQTT
 
@@ -19,6 +21,7 @@ A paired sensor reconnects automatically after a battery change. A short tap whi
 | --- | --- |
 | `contact` | `true` when the magnet is near the sensor (door closed), `false` when it is away (door open) |
 | `voltage` | Battery rail in millivolts, rounded to the nearest 100 mV. A reading of `3000` means 3.0 V. |
+| `battery` | Estimated CR2032 charge in percent. The converter uses the `3V_2100` curve, which maps 2500 mV to 8%. The 100 mV resolution can cause large jumps in the estimate. |
 
 Home Assistant shows the **Contact** entity as **Open** (`on`) when Zigbee2MQTT reports `contact: false`, and **Closed** (`off`) when it reports `contact: true`.
 
