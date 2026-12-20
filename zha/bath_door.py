@@ -62,15 +62,9 @@ class DoorBattery(Sensor):
         ),
     }
 
-    # Keep the original 2.1–3.3 V scale below the 3.0 V full threshold.
-    EMPTY = 21
-    FULL = 30
-    SCALE_MAX = 33
-
     def formatter(self, value: int) -> int:
-        if value >= self.FULL:
-            return 100
-        return round(100 * max(0, value - self.EMPTY) / (self.SCALE_MAX - self.EMPTY))
+        # Zigbee reports tenths of a volt. Each step above 2.0 V adds 10%.
+        return min(100, max(0, (value - 20) * 10))
 
 
 (

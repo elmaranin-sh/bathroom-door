@@ -19,7 +19,7 @@ The v2 quirk matches manufacturer `DIY` and model `BathDoor-E73`. Check that the
 
 The **Installed firmware** diagnostic reads the version string from endpoint 1, Basic cluster, `sw_build_id` (0x4000). The separate **Firmware** entity on endpoint 2 tracks OTA updates. Its status can be **Unknown** even when the installed version is known.
 
-The battery and voltage entities share one voltage report. ZHA shows 100% at 3000 mV and above. Lower readings keep the original linear scale, with 0% at 2100 mV, 50% at 2700 mV and 67% at 2900 mV.
+The battery and voltage entities share one voltage report. ZHA estimates charge linearly from 0% at 2000 mV to 100% at 3000 mV. Each 100 mV step changes the estimate by 10 percentage points. Readings outside that range stay at 0% or 100%.
 
 Voltage shows the measured supply in 100 mV steps. To check the last sample, open **Manage Zigbee device** and read `battery_voltage` (0x0020) in the Power Configuration cluster on endpoint 1. A value of `33` means 3300 mV. Reading this attribute returns the stored sample. The sensor measures again on reconnect and once an hour.
 
