@@ -45,7 +45,30 @@ Disconnect the probe and switch to battery power. [Pairing and operation](operat
 
 Increment the patch, minor or major number and build with the original signing key. Each version component fits in one byte. Manufacturer code `0xFFF1` and image type `0x4244` identify the door sensor. [Firmware version](../VERSION)
 
-For a local update, copy `dist/index.json` and its matching `.zigbee` file next to the Zigbee2MQTT configuration file. Keep the firmware filename intact and select that index on the device's OTA page. For a shared release, upload the signed `.zigbee` file to the project's release. Add its index entry with the version-specific download URL to the shared index. [Shared OTA index](https://github.com/Elmaranin/zigbee-ota-index)
+### Configure ZHA
+
+Merge the following into the existing top-level `zha` section of Home Assistant's `configuration.yaml`, keeping any custom quirk settings. Restart Home Assistant. The [shared OTA index](https://github.com/elmaranin-sh/zigbee-ota-index) tracks the latest release, so the URL stays the same across updates.
+
+```yaml
+zha:
+  zigpy_config:
+    ota:
+      extra_providers:
+        - type: z2m
+          url: https://raw.githubusercontent.com/elmaranin-sh/zigbee-ota-index/main/index.json
+```
+
+Allow time for the sensor to query for updates. Open **Firmware** on the device page to install an available update. After it restarts, check **Installed firmware** and move the magnet to verify contact reports.
+
+### Test a local build
+
+For ZHA, copy `dist/zha-index.json` and the matching `.zigbee` file into `/config/zigbee_ota/`. Use `type: z2m_local` with `index_file: /config/zigbee_ota/zha-index.json` in place of the remote provider and URL above. Restart Home Assistant.
+
+For Zigbee2MQTT, copy `dist/index.json` and its matching `.zigbee` file next to the Zigbee2MQTT configuration file. Keep the firmware filename intact and select that index on the device's OTA page.
+
+### Publish a release
+
+Use the tag `v<version>` matching the signed build. Attach `dist/release/index.json` as `index.json` and the matching `.zigbee` file with its original name to the latest GitHub release. The shared index reads the [latest release index](https://github.com/elmaranin-sh/bathroom-door/releases/latest/download/index.json) automatically. Each entry points to the exact release that produced the checksum.
 
 After upgrading from 1.0, install the current converter, re-interview the device to discover its Power Configuration cluster, then run **Reconfigure** to bind voltage reporting.
 

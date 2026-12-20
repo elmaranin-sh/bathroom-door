@@ -1,5 +1,30 @@
 # Pairing and operation
 
+Choose the integration that manages your Zigbee network. Both use the same firmware.
+
+## Set up ZHA in Home Assistant
+
+1. Copy [bath_door.py](../zha/bath_door.py) to `/config/custom_zha_quirks/bath_door.py`. Create the directory first. If you already have a custom quirks directory, use it and skip step 2.
+2. Add the following setting to Home Assistant's `configuration.yaml`. Merge it into the existing `zha` section if you have one.
+
+   ```yaml
+   zha:
+     custom_quirks_path: /config/custom_zha_quirks
+   ```
+
+3. Restart Home Assistant. For a sensor already on this ZHA network, open its device page and select **Reconfigure**.
+4. For a new sensor, start adding a device in ZHA, insert the battery and briefly tap the button. If the sensor is still paired to a different Zigbee network, [reset it](#factory-reset) before the short tap.
+
+The v2 quirk matches manufacturer `DIY` and model `BathDoor-E73`. Check that the door entity shows **Closed** with the magnet nearby and **Open** when it moves away.
+
+The **Installed firmware** diagnostic reads the version string from endpoint 1, Basic cluster, `sw_build_id` (0x4000). The separate **Firmware** entity on endpoint 2 tracks OTA updates. Its status can be **Unknown** even when the installed version is known.
+
+The battery and voltage entities share one voltage report. ZHA shows 100% at 3000 mV and above. Lower readings keep the original linear scale, with 0% at 2100 mV, 50% at 2700 mV and 67% at 2900 mV.
+
+Voltage shows the measured supply in 100 mV steps. To check the last sample, open **Manage Zigbee device** and read `battery_voltage` (0x0020) in the Power Configuration cluster on endpoint 1. A value of `33` means 3300 mV. Reading this attribute returns the stored sample. The sensor measures again on reconnect and once an hour.
+
+Tested with ZHA 2.5.2 and zha-quirks 2.5.1. Older versions without `QuirkBuilder.replaces_entity` cannot load this quirk.
+
 ## Install the Zigbee2MQTT converter
 
 1. In Zigbee2MQTT's `configuration.yaml`, set `enable_external_js: true` under `advanced`.
@@ -15,7 +40,7 @@ If you see `binary_input` or an error configuring `batteryPercentageRemaining`, 
 
 A paired sensor reconnects automatically after a battery change. A short tap while connected leaves the pairing intact.
 
-## Read the measurements
+## Read the Zigbee2MQTT measurements
 
 | Zigbee2MQTT property | Meaning |
 | --- | --- |
@@ -29,7 +54,7 @@ Endpoint 1 serves the Basic, Binary Input and Power Configuration clusters. Endp
 
 ## Factory reset
 
-Hold the button continuously for at least **five seconds**, then release. The sensor leaves the network and clears its saved Zigbee settings. To join again, enable **Permit join** on the desired coordinator and make a separate short tap.
+Hold the button continuously for at least **five seconds**, then release. The sensor leaves the network and clears its saved Zigbee settings. To join again, start adding a device in ZHA or enable **Permit join** in Zigbee2MQTT and make a separate short tap.
 
 ## Check the assembled sensor
 

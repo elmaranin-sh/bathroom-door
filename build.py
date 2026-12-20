@@ -62,12 +62,22 @@ def build_firmware(root, key, dist):
     entry = {"manufacturerCode": manufacturer, "imageType": image_type, "modelId": "BathDoor-E73",
              "fileVersion": file_version, "fileSize": len(data), "url": package.name,
              "sha512": hashlib.sha512(data).hexdigest()}
+    # Keep each published checksum tied to its release even after "latest" moves.
+    release_url = f"https://github.com/elmaranin-sh/bathroom-door/releases/download/v{version}/{package.name}"
+    indexes = {
+        "index.json": entry,
+        "zha-index.json": {**entry, "path": package.name},
+        "release/index.json": {**entry, "url": release_url},
+    }
+    (dist / "release").mkdir(exist_ok=True)
     with TemporaryDirectory(dir=dist) as temp:
         staging = Path(temp)
         boot.write_hex_file(str(staging / "install.hex"))
         (staging / package.name).write_bytes(data)
-        (staging / "index.json").write_text(json.dumps([entry], indent=2) + "\n")
-        for name in ("install.hex", package.name, "index.json"):
+        (staging / "release").mkdir()
+        for name, metadata in indexes.items():
+            (staging / name).write_text(json.dumps([metadata], indent=2) + "\n")
+        for name in ("install.hex", package.name, *indexes):
             (staging / name).replace(dist / name)
     for old in dist.glob("FFF1-4244-*-BathDoor-E73.zigbee"):
         if old.name != package.name:
