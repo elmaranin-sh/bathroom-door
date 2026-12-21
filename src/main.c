@@ -3,14 +3,22 @@
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/input/input.h>
 #include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
 #include <zephyr/sys/reboot.h>
 #include <zboss_api.h>
 #include <zb_nrf_platform.h>
 #include <zigbee/zigbee_app_utils.h>
+#include <zigbee/zigbee_error_handler.h>
 #include <zigbee/zigbee_fota.h>
+
+LOG_MODULE_REGISTER(bath_door);
 
 #define CONTACT_EP 1
 #define SERVER ZB_ZCL_CLUSTER_SERVER_ROLE
+#define MSEC_PER_MIN (SEC_PER_MIN * MSEC_PER_SEC)
+#define MSEC_PER_HOUR (SEC_PER_HOUR * MSEC_PER_SEC)
+
+BUILD_ASSERT(ZB_MILLISECONDS_TO_BEACON_INTERVAL(30 * MSEC_PER_MIN) < ZB_HALF_MAX_TIME_VAL);
 
 static const struct gpio_dt_spec contact = GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), contact_gpios);
 static const struct adc_dt_spec supply = ADC_DT_SPEC_GET(DT_PATH(zephyr_user));
@@ -61,6 +69,87 @@ ZB_AF_DECLARE_ENDPOINT_DESC(contact_ep, CONTACT_EP, ZB_AF_HA_PROFILE_ID, 0, NULL
 extern zb_af_endpoint_desc_t zigbee_fota_client_ep;
 ZBOSS_DECLARE_DEVICE_CTX_2_EP(door_ctx, contact_ep, zigbee_fota_client_ep);
 
+/* Only the Zigbee thread touches the rejoin state and its alarms. */
+static int64_t disconnected_at = -1;
+static int64_t last_attempt;
+static uint32_t initial_delay_ms;
+
+static void retry_join(zb_cb_param_t unused);
+
+/* Keep the SDK's ten-minute safeguard for a stalled steering operation. */
+static void steering_timeout(zb_cb_param_t buf)
+{
+	if (disconnected_at < 0 || !zigbee_network_join_commissioning_active()) {
+		if (buf != ZB_UNDEFINED_BUFFER) {
+			zb_buf_free(buf);
+		}
+		return;
+	}
+	if (buf == ZB_UNDEFINED_BUFFER) {
+		zb_buf_get_out_delayed(steering_timeout);
+	} else {
+		bdb_cancel_joining(buf);
+	}
+}
+
+static void stop_retries(void)
+{
+	disconnected_at = -1;
+	ZB_SCHEDULE_APP_ALARM_CANCEL(retry_join, ZB_ALARM_ANY_PARAM);
+	ZB_SCHEDULE_APP_ALARM_CANCEL(steering_timeout, ZB_ALARM_ANY_PARAM);
+}
+
+static void schedule_retry(void)
+{
+	int64_t now = k_uptime_get();
+	if (disconnected_at < 0) {
+		disconnected_at = now;
+		last_attempt = now;
+		initial_delay_ms = MSEC_PER_SEC;
+	}
+	int64_t elapsed = now - disconnected_at;
+	uint32_t delay;
+
+	/* Match Nordic's exponential backoff, then send one attempt per interval.
+	 * Clip the last wait in each phase so we retry at the boundary.
+	 */
+	if (elapsed < 3 * MSEC_PER_MIN) {
+		delay = MIN(initial_delay_ms, 3 * MSEC_PER_MIN - elapsed);
+		initial_delay_ms = MIN(2 * initial_delay_ms, 3 * MSEC_PER_MIN);
+	} else {
+		/* Count time spent scanning toward the interval between attempts. */
+		int64_t next;
+		if (elapsed < 30 * MSEC_PER_MIN) {
+			next = MIN(last_attempt + MSEC_PER_MIN, disconnected_at + 30 * MSEC_PER_MIN);
+		} else if (elapsed < 6 * MSEC_PER_HOUR) {
+			next = MIN(last_attempt + 5 * MSEC_PER_MIN, disconnected_at + 6 * MSEC_PER_HOUR);
+		} else {
+			next = last_attempt + 30 * MSEC_PER_MIN;
+		}
+		delay = MAX(next - now, 1);
+	}
+	ZB_SCHEDULE_APP_ALARM_CANCEL(retry_join, ZB_ALARM_ANY_PARAM);
+	ZB_ERROR_CHECK(ZB_SCHEDULE_APP_ALARM(retry_join, 0,
+					   ZB_MILLISECONDS_TO_BEACON_INTERVAL(delay)));
+}
+
+static void retry_join(zb_cb_param_t unused)
+{
+	if (disconnected_at < 0 || resetting || wait_for_pairing || zb_bdb_is_factory_new() ||
+	    zigbee_network_join_commissioning_active()) {
+		return;
+	}
+	ZB_SCHEDULE_APP_ALARM_CANCEL(retry_join, ZB_ALARM_ANY_PARAM);
+	last_attempt = k_uptime_get();
+	if (!bdb_start_top_level_commissioning(ZB_BDB_NETWORK_STEERING_ONLY)) {
+		schedule_retry();
+		return;
+	}
+	zigbee_network_join_commissioning_set_active(true);
+	ZB_ERROR_CHECK(ZB_SCHEDULE_APP_ALARM(steering_timeout, ZB_UNDEFINED_BUFFER,
+					   ZB_MILLISECONDS_TO_BEACON_INTERVAL(10 * MSEC_PER_MIN)));
+}
+
 static void read_contact(zb_cb_param_t unused)
 {
 	int level = gpio_pin_get_dt(&contact);
@@ -68,6 +157,7 @@ static void read_contact(zb_cb_param_t unused)
 		zb_uint8_t value = level != 0;
 		ZB_ZCL_SET_ATTRIBUTE(CONTACT_EP, ZB_ZCL_CLUSTER_ID_BINARY_INPUT, SERVER,
 			ZB_ZCL_ATTR_BINARY_INPUT_PRESENT_VALUE_ID, &value, ZB_FALSE);
+		retry_join(0);
 	}
 }
 
@@ -129,8 +219,11 @@ static void button_action(zb_cb_param_t reset)
 		}
 	} else if (reset) {
 		resetting = true;
+		stop_retries();
 		zigbee_network_rejoin_abort();
 		zb_bdb_reset_via_local_action(0);
+	} else if (disconnected_at >= 0) {
+		retry_join(0);
 	} else if (!ZB_JOINED()) {
 		wait_for_pairing = false;
 		if (zb_bdb_is_factory_new()) {
@@ -200,22 +293,37 @@ void zboss_signal_handler(zb_cb_param_t param)
 			return;
 		}
 	}
-	bool reset_leave = sig == ZB_ZDO_SIGNAL_LEAVE && result == RET_OK &&
+	bool left = sig == ZB_ZDO_SIGNAL_LEAVE && result == RET_OK;
+	bool reset_leave = left &&
 		ZB_ZDO_SIGNAL_GET_PARAMS(header, zb_zdo_signal_leave_params_t)->leave_type ==
 		ZB_NWK_LEAVE_TYPE_RESET;
+	bool join_result = sig == ZB_BDB_SIGNAL_DEVICE_REBOOT ||
+		sig == ZB_BDB_SIGNAL_TC_REJOIN_DONE || sig == ZB_BDB_SIGNAL_STEERING;
+	bool failed = (join_result && result != RET_OK) || sig == ZB_BDB_SIGNAL_STEERING_CANCELLED;
 	if (sig == ZB_ZDO_SIGNAL_LEAVE && (resetting || reset_leave)) {
 		resetting = false;
 		wait_for_pairing = result == RET_OK;
+		stop_retries();
 		zigbee_network_rejoin_abort();
 		k_work_cancel_delayable(&voltage_work);
+	} else if ((left || failed) && !resetting && !wait_for_pairing &&
+		   !deferred_start && !zb_bdb_is_factory_new()) {
+		/* The default handler would start a second, time-limited retry loop.
+		 * Leave factory-new commissioning to it, but own saved-network retries.
+		 */
+		ZB_SCHEDULE_APP_ALARM_CANCEL(steering_timeout, ZB_ALARM_ANY_PARAM);
+		zigbee_network_join_commissioning_set_active(false);
+		schedule_retry();
 	} else if ((!resetting && !wait_for_pairing) || sig == ZB_COMMON_SIGNAL_CAN_SLEEP) {
 		zigbee_default_signal_handler(buf);
 	}
-	if (result == RET_OK && (sig == ZB_BDB_SIGNAL_DEVICE_FIRST_START ||
-	    sig == ZB_BDB_SIGNAL_DEVICE_REBOOT || sig == ZB_BDB_SIGNAL_TC_REJOIN_DONE ||
-	    sig == ZB_BDB_SIGNAL_STEERING)) {
+	if (result == RET_OK && (sig == ZB_BDB_SIGNAL_DEVICE_FIRST_START || join_result)) {
+		stop_retries();
 		read_contact(0);
 		if (ZB_JOINED()) {
+			/* The contact may have changed while reports could not be delivered. */
+			zb_zcl_mark_attr_for_reporting(CONTACT_EP, ZB_ZCL_CLUSTER_ID_BINARY_INPUT,
+						       SERVER, ZB_ZCL_ATTR_BINARY_INPUT_PRESENT_VALUE_ID);
 			sample_voltage(0);
 			if (!boot_is_img_confirmed()) {
 				boot_write_img_confirmed();

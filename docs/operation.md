@@ -40,6 +40,21 @@ If you see `binary_input` or an error configuring `batteryPercentageRemaining`, 
 
 A paired sensor reconnects automatically after a battery change. A short tap while connected leaves the pairing intact.
 
+## Recover after a network outage
+
+Starting with firmware 1.1.4, a paired sensor keeps trying to rejoin its saved network until it succeeds. Timing starts when the Zigbee stack reports a disconnection or a failed rejoin. The same schedule applies with ZHA and Zigbee2MQTT.
+
+| Time disconnected | Automatic retries |
+|---|---|
+| First 3 minutes | Start after 1 second and double the wait after each failure |
+| 3 to 30 minutes | Every minute |
+| 30 minutes to 6 hours | Every 5 minutes |
+| After 6 hours | Every 30 minutes indefinitely |
+
+Opening or closing the door, or tapping the button briefly, starts a retry immediately if the sensor is waiting. An attempt already in progress continues. These actions preserve the elapsed outage time. Once the sensor rejoins, it reports the current door state and resets the retry schedule.
+
+You can leave **Permit join** off. A factory-new or reset sensor still requires a button tap to start pairing.
+
 ## Read the Zigbee2MQTT measurements
 
 | Zigbee2MQTT property | Meaning |
@@ -62,3 +77,4 @@ Hold the button continuously for at least **five seconds**, then release. The se
 2. Compare `voltage` with a meter across pads 19 and 21. For a two-point bench check, remove the cell, power the sensor at 3.0 V, then power-cycle at 2.7 V. Expect readings near 3000 and 2700 mV after the respective reconnects.
 3. If the device resets during pairing or OTA, check the voltage at the module during radio activity. To measure sleep current, disconnect the SWD probe and measure in series with the cell after pairing.
 4. To check the button, leave **Permit join** open on a test network and perform the five-second reset. Verify that the sensor stays unpaired after release and joins on the next tap.
+5. On a test network with the coordinator as the only parent, turn it off for at least 5 minutes after the sensor detects the outage. Restore it with **Permit join** off. Without touching the sensor, check that reports resume on the next retry. Repeat twice, once opening the door during the wait and once closing it. Verify the reported state after each rejoin.
