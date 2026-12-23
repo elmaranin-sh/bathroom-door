@@ -12,10 +12,41 @@ from zhaquirks.builder import (
     SensorStateClass,
     UnitOfElectricPotential,
 )
+from zhaquirks.clusters import CustomCluster
+import zigpy.types as t
 from zigpy.zcl import ReportingConfig
 from zigpy.zcl.clusters.general import Basic
 from zigpy.zcl.clusters.general import BinaryInput as BinaryInputCluster
 from zigpy.zcl.clusters.general import PowerConfiguration
+from zigpy.zcl.foundation import BaseAttributeDefs, ZCLAttributeDef
+
+
+class DoorControl(CustomCluster):
+    """Firmware 1.1.5+ configuration and diagnostics on the contact endpoint."""
+
+    cluster_id = 0xFC44
+    ep_attribute = "door_control"
+
+    class AttributeDefs(BaseAttributeDefs):
+        tx_power = ZCLAttributeDef(
+            id=0, type=t.int8s, access="rwp", manufacturer_code=0xFFF1
+        )
+        uptime = ZCLAttributeDef(
+            id=1, type=t.uint32_t, access="rp", manufacturer_code=0xFFF1
+        )
+        reset_reason = ZCLAttributeDef(
+            id=2, type=t.enum8, access="rp", manufacturer_code=0xFFF1
+        )
+
+
+RESET_REASONS = {
+    0: "Power-on or brownout",
+    1: "Watchdog",
+    2: "Software reset",
+    3: "CPU lockup",
+    4: "Reset pin",
+    5: "Other",
+}
 
 
 class DoorContact(BinaryInput):
@@ -24,6 +55,14 @@ class DoorContact(BinaryInput):
     _attr_device_class = BinarySensorDeviceClass.DOOR
     _attr_translation_key = None
     _server_cluster_config = {
+        # Builder entities with reporting enabled otherwise rely on the cache
+        # until the first report, which can take six hours after an upgrade.
+        DoorControl.cluster_id: ClusterConfig(
+            attributes={
+                attr: AttrConfig(read_on_startup=True)
+                for attr in DoorControl.AttributeDefs
+            }
+        ),
         BinaryInputCluster.cluster_id: ClusterConfig(
             bind=True,
             attributes={
@@ -69,6 +108,39 @@ class DoorBattery(Sensor):
 
 (
     QuirkBuilder("DIY", "BathDoor-E73")
+    # Also add the cluster to devices whose cached interview predates 1.1.5.
+    .adds(DoorControl, endpoint_id=1)
+    .number(
+        attribute_name="tx_power",
+        cluster_id=DoorControl.cluster_id,
+        min_value=-8,
+        max_value=8,
+        step=4,
+        unit="dBm",
+        reporting_config=ReportingConfig(0, 21600, 1),
+        translation_key="tx_power",
+        fallback_name="Transmit power",
+    )
+    .sensor(
+        attribute_name="uptime",
+        cluster_id=DoorControl.cluster_id,
+        entity_type=EntityType.DIAGNOSTIC,
+        device_class=SensorDeviceClass.DURATION,
+        unit="s",
+        suggested_display_precision=0,
+        reporting_config=ReportingConfig(60, 300, 300),
+        translation_key="uptime",
+        fallback_name="Uptime",
+    )
+    .sensor(
+        attribute_name="reset_reason",
+        cluster_id=DoorControl.cluster_id,
+        entity_type=EntityType.DIAGNOSTIC,
+        attribute_converter=lambda value: RESET_REASONS.get(value, "Unknown"),
+        reporting_config=ReportingConfig(0, 21600, 1),
+        translation_key="reset_reason",
+        fallback_name="Last reset reason",
+    )
     .replaces_entity(BinaryInput, DoorContact, endpoint_id=1)
     .replaces_entity(Battery, DoorBattery, endpoint_id=1)
     .sensor(

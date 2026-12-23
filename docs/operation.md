@@ -25,6 +25,26 @@ Voltage shows the measured supply in 100 mV steps. To check the last sample, ope
 
 Tested with ZHA 2.5.2 and zha-quirks 2.5.1. Older versions without `QuirkBuilder.replaces_entity` cannot load this quirk.
 
+## Adjust transmit power in ZHA
+
+For a paired 1.1.4 device, [install the 1.1.5 update](firmware.md#test-a-local-build) once on a stable supply. After the update, replace `/config/custom_zha_quirks/bath_door.py` with the [new quirk](../zha/bath_door.py), restart Home Assistant and select **Reconfigure** on the sensor page. Keep the existing pairing. The quirk supplies the new cluster even with a cached 1.1.4 interview. Older firmware cannot answer requests to this cluster.
+
+On the ZHA device page, open **Configuration → Transmit power**. Choose **−8, −4, 0, +4 or +8 dBm**. The first boot defaults to **0 dBm**. Start there, then try −4 dBm while checking both open and close reports at the installed location. A weaker link may require more retries. The setting controls only the E73 transmitter. It leaves the coordinator and receiver unchanged.
+
+Change one step at a time. ZHA can acknowledge a write before the sensor finishes applying it. Leave power connected for several seconds, then read the setting back. The sensor saves a change after all selected channels succeed. It restores the value after a battery change. If the link becomes unreliable, **tap the button three times within two seconds** to restore 0 dBm and keep the pairing. A five-second hold erases pairing.
+
+## Check whether the sensor restarted
+
+In **Manage Zigbee device**, select endpoint 1, cluster `door_control` (`0xFC44`, manufacturer `0xFFF1`). Use **Read attribute** on `uptime` twice at least 20 seconds apart. Two increasing values confirm the application and Zigbee read path were working during that interval. A lower value indicates a reboot. A timeout can also mean the sleepy sensor missed the request or lost its link.
+
+| Attribute | Meaning |
+|---|---|
+| `tx_power` (0x0000) | Requested signed dBm setting. Actual RF output requires measurement. |
+| `uptime` (0x0001) | Seconds since boot, refreshed every 15 seconds. The ZHA diagnostic normally reports about every five minutes after configuration. |
+| `reset_reason` (0x0002) | Last boot cause. **Watchdog** means a feed deadline was missed. **Software reset** can follow an update or a fatal error. **Power-on or brownout** means no specific reset flag was set. The nRF52840 cannot distinguish those two cases here. |
+
+If reports stop, record the time, last uptime, any live reads and VDD at pads 19 and 21 before touching the button or battery. Wait at least a minute plus rejoin time. A battery removal changes the next reset indication. If uptime advances while contact reports are missing, check the signal at pad 30 and the Binary Input attribute directly.
+
 ## Install the Zigbee2MQTT converter
 
 1. In Zigbee2MQTT's `configuration.yaml`, set `enable_external_js: true` under `advanced`.
@@ -65,11 +85,11 @@ You can leave **Permit join** off. A factory-new or reset sensor still requires 
 
 Home Assistant shows the **Contact** entity as **Open** (`on`) when Zigbee2MQTT reports `contact: false`, and **Closed** (`off`) when it reports `contact: true`.
 
-Endpoint 1 serves the Basic, Binary Input and Power Configuration clusters. Endpoint 2 handles firmware updates. The firmware reads the contact at startup and when its input changes. It samples VDD on joining or reconnecting and once an hour while connected. Zigbee reports BatteryVoltage (cluster 0x0001, attribute 0x0020) in tenths of a volt. The converter requests reports for a one-step change, with a six-hour maximum interval for an unchanged reading.
+Endpoint 1 serves Basic, Binary Input, Power Configuration and, from 1.1.5, the custom control cluster. The Zigbee2MQTT converter exposes contact, voltage and battery only. Endpoint 2 handles firmware updates. The firmware reads the contact at startup and when its input changes. It samples VDD on joining or reconnecting and once an hour while connected. Zigbee reports BatteryVoltage (cluster 0x0001, attribute 0x0020) in tenths of a volt. The converter requests reports for a one-step change, with a six-hour maximum interval for an unchanged reading.
 
 ## Factory reset
 
-Hold the button continuously for at least **five seconds**, then release. The sensor leaves the network and clears its saved Zigbee settings. To join again, start adding a device in ZHA or enable **Permit join** in Zigbee2MQTT and make a separate short tap.
+Hold the button continuously for at least **five seconds**, then release. The sensor leaves the network and clears its saved Zigbee settings. A successful reset also restores 0 dBm in 1.1.5. To join again, start adding a device in ZHA or enable **Permit join** in Zigbee2MQTT and make a separate short tap.
 
 ## Check the assembled sensor
 

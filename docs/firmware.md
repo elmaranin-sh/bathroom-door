@@ -64,6 +64,8 @@ Allow time for the sensor to query for updates. Open **Firmware** on the device 
 
 For ZHA, copy `dist/zha-index.json` and the matching `.zigbee` file into `/config/zigbee_ota/`. Use `type: z2m_local` with `index_file: /config/zigbee_ota/zha-index.json` in place of the remote provider and URL above. Restart Home Assistant.
 
+For 1.1.5 the matching image is `FFF1-4244-01010500-BathDoor-E73.zigbee`. Install it from **Firmware** with stable power. After the sensor reconnects, [update the ZHA quirk and reconfigure](operation.md#adjust-transmit-power-in-zha). The new configuration cluster is on endpoint 1. The OTA endpoint, image type and partition layout are unchanged.
+
 For Zigbee2MQTT, copy `dist/index.json` and its matching `.zigbee` file next to the Zigbee2MQTT configuration file. Keep the firmware filename intact and select that index on the device's OTA page.
 
 ### Publish a release
@@ -73,3 +75,13 @@ Use the tag `v<version>` matching the signed build. Attach `dist/release/index.j
 After upgrading from 1.0, install the current converter, re-interview the device to discover its Power Configuration cluster, then run **Reconfigure** to bind voltage reporting.
 
 MCUboot uses a 448 KiB primary slot and a 444 KiB download slot in the module's 1 MiB flash. The extra 4 KiB sector supports image swapping. Both slots end before the Zigbee network data and download settings. A trial firmware confirms itself after joining the network. Before mounting the sensor, test an OTA upgrade to a higher version and verify the firmware ID, pairing, contact and voltage after reboot.
+
+## Recovery in 1.1.5
+
+The application starts a 60-second hardware watchdog in main. It retries settings and input initialization after 1, 2 and 4 seconds. Persistent failure or a failed OTA client startup leaves the watchdog running. A watchdog setup error requests a software restart after 30 seconds. Fatal kernel errors request a reboot.
+
+Only the Zigbee callback feeds the watchdog, every 15 seconds, including while unpaired and during network outages. An incomplete power change blocks feeding. The watchdog cannot diagnose a live scheduler with a stale network state, loss of a parent, poor power or a broken input. The [1.1.4 rejoin schedule](operation.md#recover-after-a-network-outage) still starts on reported failure or disconnection.
+
+The signed byte `door/tx` uses the existing Zephyr settings partition at `0xf9000`. ZBOSS keeps its network storage at `0xf0000`. Missing or unsupported power values select 0 dBm. Before commissioning, the sensor sets every enabled channel (11–26). A changed value is saved only after the full sequence succeeds. After three failed attempts it restarts to reload persisted settings. A rollback to 1.1.4 ignores this key. Preserve the settings partition for subsequent upgrades.
+
+See the [1.1.5 verification record](verification-1.1.5.md) for the current hardware test status.

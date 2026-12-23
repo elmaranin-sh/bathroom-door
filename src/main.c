@@ -1,6 +1,7 @@
 #include <zephyr/dfu/mcuboot.h>
 #include <zephyr/drivers/adc.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/watchdog.h>
 #include <zephyr/input/input.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
@@ -10,10 +11,10 @@
 #include <zigbee/zigbee_app_utils.h>
 #include <zigbee/zigbee_error_handler.h>
 #include <zigbee/zigbee_fota.h>
+#include "door_control.h"
 
 LOG_MODULE_REGISTER(bath_door);
 
-#define CONTACT_EP 1
 #define SERVER ZB_ZCL_CLUSTER_SERVER_ROLE
 #define MSEC_PER_MIN (SEC_PER_MIN * MSEC_PER_SEC)
 #define MSEC_PER_HOUR (SEC_PER_HOUR * MSEC_PER_SEC)
@@ -56,13 +57,15 @@ static zb_zcl_cluster_desc_t clusters[] = {
 			    SERVER, ZB_ZCL_MANUF_CODE_INVALID),
 	ZB_ZCL_CLUSTER_DESC(ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ARRAY_SIZE(power_attrs), power_attrs,
 			    SERVER, ZB_ZCL_MANUF_CODE_INVALID),
+	{DOOR_CLUSTER, ARRAY_SIZE(door_attrs), door_attrs, SERVER, DOOR_MANUFACTURER, door_cluster_init},
 };
-ZB_DECLARE_SIMPLE_DESC(3, 0);
-static ZB_AF_SIMPLE_DESC_TYPE(3, 0) desc = {
-	CONTACT_EP, ZB_AF_HA_PROFILE_ID, ZB_HA_SIMPLE_SENSOR_DEVICE_ID, 0, 0, 3, 0,
-	{ZB_ZCL_CLUSTER_ID_BASIC, ZB_ZCL_CLUSTER_ID_BINARY_INPUT, ZB_ZCL_CLUSTER_ID_POWER_CONFIG}
+ZB_DECLARE_SIMPLE_DESC(4, 0);
+static ZB_AF_SIMPLE_DESC_TYPE(4, 0) desc = {
+	CONTACT_EP, ZB_AF_HA_PROFILE_ID, ZB_HA_SIMPLE_SENSOR_DEVICE_ID, 0, 0, 4, 0,
+	{ZB_ZCL_CLUSTER_ID_BASIC, ZB_ZCL_CLUSTER_ID_BINARY_INPUT, ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+	 DOOR_CLUSTER}
 };
-ZBOSS_DEVICE_DECLARE_REPORTING_CTX(reports, ZB_ZCL_BINARY_INPUT_REPORT_ATTR_COUNT + 1);
+ZBOSS_DEVICE_DECLARE_REPORTING_CTX(reports, ZB_ZCL_BINARY_INPUT_REPORT_ATTR_COUNT + 1 + DOOR_REPORT_COUNT);
 ZB_AF_DECLARE_ENDPOINT_DESC(contact_ep, CONTACT_EP, ZB_AF_HA_PROFILE_ID, 0, NULL,
 	ARRAY_SIZE(clusters), clusters, (zb_af_simple_desc_1_1_t *)&desc,
 	ARRAY_SIZE(reports), reports, 0, NULL);
@@ -206,23 +209,80 @@ static void queue_voltage(struct k_work *work)
 	}
 }
 
+/* Only a callback that actually executes on the Zigbee thread can feed the
+ * watchdog. Keep checking while unpaired or offline, independent of RF traffic.
+ */
+static const struct device *const watchdog = DEVICE_DT_GET(DT_NODELABEL(wdt0));
+static int watchdog_channel;
+static void queue_health_check(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(health_work, queue_health_check);
+
+static void health_check(zb_cb_param_t unused)
+{
+	door_update_uptime();
+	/* A missing TX completion can strand a write even with a live scheduler. */
+	if (!door_power_pending()) {
+		wdt_feed(watchdog, watchdog_channel);
+	}
+	k_work_reschedule(&health_work, K_SECONDS(15));
+}
+
+static void queue_health_check(struct k_work *work)
+{
+	if (zigbee_schedule_callback(health_check, 0) != RET_OK) {
+		k_work_reschedule(&health_work, K_SECONDS(1));
+	}
+}
+
+static void resume_startup(void)
+{
+	zigbee_default_signal_handler(deferred_start);
+	zb_buf_free(deferred_start);
+	deferred_start = 0;
+}
+
+void door_power_ready(void)
+{
+	atomic_set(&stack_ready, 1);
+	k_work_reschedule(&health_work, K_NO_WAIT);
+	if (!zb_bdb_is_factory_new()) {
+		resume_startup();
+	}
+}
+
 static void button_action(zb_cb_param_t reset)
 {
+	static int64_t first_tap;
+	static unsigned int taps;
+
 	if (resetting) {
 		return;
 	}
 	if (deferred_start) {
 		if (!reset) {
-			zigbee_default_signal_handler(deferred_start);
-			zb_buf_free(deferred_start);
-			deferred_start = 0;
+			resume_startup();
 		}
-	} else if (reset) {
+		return;
+	}
+	if (reset) {
+		taps = 0;
 		resetting = true;
 		stop_retries();
 		zigbee_network_rejoin_abort();
 		zb_bdb_reset_via_local_action(0);
-	} else if (disconnected_at >= 0) {
+		return;
+	}
+	/* Restore reachability without erasing pairing if the new level is too low. */
+	int64_t now = k_uptime_get();
+	if (!taps || now - first_tap > 2000) {
+		first_tap = now;
+		taps = 0;
+	}
+	if (++taps == 3) {
+		taps = 0;
+		door_default_power();
+	}
+	if (disconnected_at >= 0) {
 		retry_join(0);
 	} else if (!ZB_JOINED()) {
 		wait_for_pairing = false;
@@ -286,12 +346,10 @@ void zboss_signal_handler(zb_cb_param_t param)
 
 	zigbee_fota_signal_handler(buf);
 	if (sig == ZB_ZDO_SIGNAL_SKIP_STARTUP) {
-		atomic_set(&stack_ready, 1);
-		if (zb_bdb_is_factory_new()) {
-			/* The first tap resumes startup and releases this signal buffer. */
-			deferred_start = buf;
-			return;
-		}
+		/* Resume after per-channel TX setup, and a tap for factory-new units. */
+		deferred_start = buf;
+		door_apply_startup_power();
+		return;
 	}
 	bool left = sig == ZB_ZDO_SIGNAL_LEAVE && result == RET_OK;
 	bool reset_leave = left &&
@@ -303,6 +361,9 @@ void zboss_signal_handler(zb_cb_param_t param)
 	if (sig == ZB_ZDO_SIGNAL_LEAVE && (resetting || reset_leave)) {
 		resetting = false;
 		wait_for_pairing = result == RET_OK;
+		if (wait_for_pairing) {
+			door_default_power();
+		}
 		stop_retries();
 		zigbee_network_rejoin_abort();
 		k_work_cancel_delayable(&voltage_work);
@@ -325,6 +386,8 @@ void zboss_signal_handler(zb_cb_param_t param)
 			zb_zcl_mark_attr_for_reporting(CONTACT_EP, ZB_ZCL_CLUSTER_ID_BINARY_INPUT,
 						       SERVER, ZB_ZCL_ATTR_BINARY_INPUT_PRESENT_VALUE_ID);
 			sample_voltage(0);
+			door_update_uptime();
+			door_report_diagnostics();
 			if (!boot_is_img_confirmed()) {
 				boot_write_img_confirmed();
 			}
@@ -335,7 +398,7 @@ void zboss_signal_handler(zb_cb_param_t param)
 	}
 }
 
-int main(void)
+static int init_inputs(void)
 {
 	if (!adc_is_ready_dt(&supply) || adc_channel_setup_dt(&supply) < 0 ||
 	    !device_is_ready(DEVICE_DT_GET(DT_NODELABEL(button_gestures)))) {
@@ -344,21 +407,50 @@ int main(void)
 	if (!gpio_is_ready_dt(&contact) || gpio_pin_configure_dt(&contact, GPIO_INPUT) < 0) {
 		return -ENODEV;
 	}
-	gpio_init_callback(&contact_irq, contact_changed, BIT(contact.pin));
-	if (gpio_add_callback(contact.port, &contact_irq) < 0 ||
-	    gpio_pin_interrupt_configure_dt(&contact, GPIO_INT_EDGE_BOTH) < 0) {
+	if (gpio_add_callback(contact.port, &contact_irq) < 0) {
+		return -EIO;
+	}
+	if (gpio_pin_interrupt_configure_dt(&contact, GPIO_INT_EDGE_BOTH) < 0) {
+		gpio_remove_callback(contact.port, &contact_irq);
 		return -EIO;
 	}
 	int level = gpio_pin_get_dt(&contact);
 	if (level < 0) {
+		gpio_pin_interrupt_configure_dt(&contact, GPIO_INT_DISABLE);
+		gpio_remove_callback(contact.port, &contact_irq);
 		return level;
 	}
 	closed = level != 0;
+	return 0;
+}
+
+int main(void)
+{
+	const struct wdt_timeout_cfg timeout = {
+		.window.max = 60000,
+		.flags = WDT_FLAG_RESET_SOC,
+	};
+	if (!device_is_ready(watchdog) ||
+	    (watchdog_channel = wdt_install_timeout(watchdog, &timeout)) < 0 ||
+	    wdt_setup(watchdog, WDT_OPT_PAUSE_HALTED_BY_DBG) != 0) {
+		k_sleep(K_SECONDS(30));
+		sys_reboot(SYS_REBOOT_COLD);
+	}
+	gpio_init_callback(&contact_irq, contact_changed, BIT(contact.pin));
+	for (int attempt = 0; door_control_init() || init_inputs(); ++attempt) {
+		if (attempt == 3) {
+			/* Leave the watchdog armed to bound the restart rate. */
+			k_sleep(K_FOREVER);
+		}
+		k_sleep(K_SECONDS(1 << attempt));
+	}
 	BUILD_ASSERT(sizeof(CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION) <= sizeof(firmware));
 	ZB_ZCL_SET_STRING_VAL(firmware, CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION,
 			      sizeof(CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION) - 1);
 	ZB_AF_REGISTER_DEVICE_CTX(&door_ctx);
-	zigbee_fota_init(ota_event);
+	if (zigbee_fota_init(ota_event) != 0) {
+		k_sleep(K_FOREVER);
+	}
 	ZB_ZCL_REGISTER_DEVICE_CB(device_command);
 	zigbee_configure_sleepy_behavior(true);
 	zigbee_enable();

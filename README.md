@@ -4,6 +4,8 @@ This CR2032-powered Zigbee door sensor reports whether the bathroom door is open
 
 Home Assistant can show the door state, battery voltage and estimated battery percentage using the [ZHA v2 quirk](zha/bath_door.py) or the [Zigbee2MQTT converter](zigbee2mqtt/bath-door.mjs). The sensor retains its pairing across battery changes and supports signed over-the-air updates.
 
+Firmware 1.1.5 adds [adjustable transmit power and restart diagnostics in ZHA](docs/operation.md#adjust-transmit-power-in-zha). The default is 0 dBm.
+
 - [Hardware and wiring](docs/wiring.md)
 - [Build, flash and update the firmware](docs/firmware.md)
 - [Pair, reset and check the sensor](docs/operation.md)

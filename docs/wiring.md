@@ -18,6 +18,8 @@ Joining pads 19 and 23 selects normal-voltage mode. The ADC measures VDD interna
 
 The SM351LT drives P0.17 directly. The button uses the internal pull-up on P0.22 and grounds the input when pressed. On a four-leg tactile switch, use a meter to find two legs that connect only while pressed.
 
+When testing without the SM351LT, hold pad 30 high through 47 kΩ to pad 19 and use a temporary switch to pad 21 to simulate a closed door. Remove the cell and temporary test wiring before fitting the sensor. A 330 Ω battery test resistor left between pads 19 and 30 could draw about 8 mA at 2.7 V when the magnet pulls the output low. This exceeds the [SM351LT absolute maximum output current of 5 mA](https://prod-edam.honeywell.com/content/dam/honeywell-edam/sps/siot/en-us/products/sensors/magnetic-sensors/omnipolar-position-sensor-ics/nanopower-series/documents/sps-siot-nanopower-series-datasheet-50095501-c-en-ciid-149711.pdf#page=3).
+
 ## SWD programming header
 
 | Probe signal | E73 connection |
