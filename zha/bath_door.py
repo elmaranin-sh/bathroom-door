@@ -1,5 +1,7 @@
 """ZHA v2 quirk for the DIY BathDoor-E73 door contact."""
 
+import asyncio
+
 from zha.application.platforms import AttrConfig, ClusterConfig, EntityCategory
 from zha.application.platforms.binary_sensor import BinaryInput
 from zha.application.platforms.sensor import Battery, Sensor
@@ -14,10 +16,15 @@ from zhaquirks.builder import (
 )
 from zhaquirks.clusters import CustomCluster
 import zigpy.types as t
-from zigpy.zcl import ReportingConfig
+from zigpy.zcl import (
+    AttributeReadEvent,
+    AttributeReportedEvent,
+    AttributeUpdatedEvent,
+    ReportingConfig,
+)
 from zigpy.zcl.clusters.general import Basic
 from zigpy.zcl.clusters.general import BinaryInput as BinaryInputCluster
-from zigpy.zcl.clusters.general import PowerConfiguration
+from zigpy.zcl.clusters.general import Ota, PowerConfiguration
 from zigpy.zcl.foundation import BaseAttributeDefs, ZCLAttributeDef
 
 
@@ -47,6 +54,66 @@ RESET_REASONS = {
     4: "Reset pin",
     5: "Other",
 }
+
+
+class InstalledFirmware(Sensor):
+    """Keep the Basic build string in sync with the OTA client's installed version."""
+
+    _attribute_name = Basic.AttributeDefs.sw_build_id.name
+    _server_cluster_config = {
+        Basic.cluster_id: ClusterConfig(
+            attributes={Basic.AttributeDefs.sw_build_id: AttrConfig(read_on_startup=True)}
+        )
+    }
+
+    def on_add(self) -> None:
+        super().on_add()
+        endpoint = self.device.device.endpoints.get(2)
+        ota = endpoint.out_clusters.get(Ota.cluster_id) if endpoint else None
+        if ota is None:
+            return
+
+        self._refresh_task = None
+        for event in (AttributeReadEvent, AttributeReportedEvent, AttributeUpdatedEvent):
+            self._on_remove_callbacks.append(
+                ota.on_event(event.event_type, self._ota_changed)
+            )
+        # A sleepy device can start with two different cached versions after OTA.
+        self._check_version(ota.get(Ota.AttributeDefs.current_file_version.id))
+
+    def _ota_changed(
+        self, event: AttributeReadEvent | AttributeReportedEvent | AttributeUpdatedEvent
+    ) -> None:
+        if event.attribute_id == Ota.AttributeDefs.current_file_version.id:
+            self._check_version(event.value)
+
+    def _check_version(self, version: int | None) -> None:
+        if version is None or version == 0xFFFFFFFF:
+            return
+        # Match build.py's encoding. Only a real Basic read updates the sensor.
+        major, minor, patch, tweak = version.to_bytes(4, "big")
+        self._expected = f"{major}.{minor}.{patch}" + (f"+{tweak}" if tweak else "")
+        if self.native_value == self._expected:
+            return
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return
+        task = self.device.gateway.async_create_background_task(
+            self._refresh_build(), name=f"Refresh {self.unique_id}"
+        )
+        self._refresh_task = task
+        self._tracked_tasks.append(task)
+        task.add_done_callback(self._tracked_tasks.remove)
+
+    async def _refresh_build(self) -> None:
+        if self.native_value == self._expected:
+            return
+        await self.async_update()
+        if self.native_value == self._expected:
+            return
+        # Allow one retry if the device was still rebooting or missed the read.
+        await asyncio.sleep(15)
+        if self.native_value != self._expected:
+            await self.async_update()
 
 
 class DoorContact(BinaryInput):
@@ -154,12 +221,13 @@ class DoorBattery(Sensor):
         unit=UnitOfElectricPotential.MILLIVOLT,
         fallback_name="Battery voltage",
     )
-    .sensor(
-        attribute_name=Basic.AttributeDefs.sw_build_id.name,
+    .adds_entity(
+        InstalledFirmware,
         cluster_id=Basic.cluster_id,
         endpoint_id=1,
+        unique_id_suffix=Basic.AttributeDefs.sw_build_id.name,
         entity_type=EntityType.DIAGNOSTIC,
-        attribute_initialized_from_cache=False,
+        force_create=True,
         translation_key="installed_firmware",
         fallback_name="Installed firmware",
     )

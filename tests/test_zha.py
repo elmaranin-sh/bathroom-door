@@ -2,9 +2,10 @@
 
 import asyncio
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import zhaquirks
+from zha.const import STATE_CHANGED
 from zha.quirks import DEVICE_REGISTRY
 from zha.zigbee.cluster_config import aggregate_cluster_configs
 from zha.zigbee.device import BaseDevice
@@ -105,12 +106,97 @@ async def check(inputs):
     await asyncio.sleep(0)
 
 
+def read_response(cluster, attr_id, value):
+    attr = cluster.find_attribute(attr_id)
+    record = foundation.ReadAttributeRecord(
+        attrid=attr_id,
+        status=foundation.Status.SUCCESS,
+        value=foundation.TypeValue(type=attr.zcl_type, value=attr.type(value)),
+    )
+    return [[record]]
+
+
+async def check_firmware(stale_on_startup):
+    gateway = MagicMock()
+    gateway.async_create_background_task.side_effect = asyncio.create_task
+    raw = resolve(gateway, "BathDoor-E73", [0, 15, 1])
+    basic = raw.endpoints[1].in_clusters[0]
+    ota = raw.endpoints[2].out_clusters[25]
+    basic.update_attribute(0x4000, "1.1.4")
+    ota.update_attribute(2, 0x01010500 if stale_on_startup else 0x01010400)
+    basic.read_attributes_raw = AsyncMock(return_value=read_response(basic, 0x4000, "1.1.5"))
+    dev = BaseDevice.new(raw, gateway)
+    await dev.async_initialize(from_cache=True)
+    (installed,) = (
+        e for e in dev.platform_entities.values() if e.fallback_name == "Installed firmware"
+    )
+    assert installed.unique_id == f"{raw.ieee}-1-sw_build_id"
+    versions = []
+    installed.on_event(STATE_CHANGED, lambda event: versions.append(installed.native_value))
+    if not stale_on_startup:
+        # An available/downloaded image does not mean the sensor has booted it.
+        ota.update_attribute(4, 0x01010500)
+        ota.update_attribute(2, 0x01010400)
+        ota.update_attribute(2, None)
+        await asyncio.sleep(0)
+        basic.read_attributes_raw.assert_not_awaited()
+        assert installed.native_value == "1.1.4"
+        # Reproduce zigpy's post-OTA read followed by a duplicate device query.
+        ota.read_attributes_raw = AsyncMock(return_value=read_response(ota, 2, 0x01010500))
+        await ota.read_attributes(["current_file_version"], allow_cache=False)
+        ota.update_attribute(2, 0x01010500)
+    await asyncio.sleep(0)
+    basic.read_attributes_raw.assert_awaited_once()
+    assert installed.native_value == "1.1.5"
+    assert versions == ["1.1.5"]
+    ota.update_attribute(2, 0x01010500)
+    await asyncio.sleep(0)
+    basic.read_attributes_raw.assert_awaited_once()
+
+    # Keep the last confirmed value while the sensor is still rebooting.
+    basic.read_attributes_raw.side_effect = [
+        TimeoutError(), read_response(basic, 0x4000, "1.1.6+1")
+    ]
+    with patch("asyncio.sleep", new_callable=AsyncMock) as delay:
+        ota.update_attribute(2, 0x01010601)
+        await installed._refresh_task
+        delay.assert_awaited_once_with(15)
+    assert installed.native_value == "1.1.6+1"
+    assert basic.read_attributes_raw.await_count == 3
+
+    # Two missed reads leave the previous version intact. A later query can retry.
+    basic.read_attributes_raw.side_effect = TimeoutError()
+    with patch("asyncio.sleep", new_callable=AsyncMock) as delay:
+        ota.update_attribute(2, 0x01010500)
+        await installed._refresh_task
+        delay.assert_awaited_once_with(15)
+    assert basic.read_attributes_raw.await_count == 5
+    assert installed.native_value == "1.1.6+1"
+    basic.read_attributes_raw.side_effect = None
+    ota.update_attribute(2, 0x01010500)
+    await installed._refresh_task
+    assert versions == ["1.1.5", "1.1.6+1", "1.1.5"]
+
+    # Cancel an outstanding retry and unsubscribe when ZHA removes the entity.
+    basic.read_attributes_raw.side_effect = TimeoutError()
+    ota.update_attribute(2, 0x01010700)
+    await asyncio.sleep(0)
+    await installed.on_remove()
+    assert installed._refresh_task.cancelled()
+    ota.update_attribute(2, 0x01010400)
+    await asyncio.sleep(0)
+    assert basic.read_attributes_raw.await_count == 7
+
+
 async def main():
     zhaquirks.setup(str(Path(__file__).resolve().parents[1] / "zha"))
     assert 0xFC44 not in resolve(MagicMock(), "Other", [0, 15, 1]).endpoints[1].in_clusters
     await check([0, 15, 1])  # Cached 1.1.4 interview
     await check([0, 15, 1, 0xFC44])
     print("ZHA discovery, reporting, diagnostics, signed TX writes and model isolation passed")
+    await check_firmware(stale_on_startup=False)
+    await check_firmware(stale_on_startup=True)
+    print("Automatic post-OTA and cached firmware refresh, retry and cleanup passed")
 
 
 if __name__ == "__main__":

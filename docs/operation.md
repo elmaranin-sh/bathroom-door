@@ -19,11 +19,15 @@ The v2 quirk matches manufacturer `DIY` and model `BathDoor-E73`. Check that the
 
 The **Installed firmware** diagnostic reads the version string from endpoint 1, Basic cluster, `sw_build_id` (0x4000). The separate **Firmware** entity on endpoint 2 tracks OTA updates. Its status can be **Unknown** even when the installed version is known.
 
+The current quirk checks the OTA client's **installed** version when the diagnostic loads and when the sensor sends its version. If the versions disagree, ZHA reads the build string automatically and retries once after 15 seconds if needed. The diagnostic keeps its last reading if the sensor misses both requests. A later OTA version message can trigger another check. Available updates and downloads alone leave the displayed version unchanged.
+
+If you installed the quirk bundled with 1.1.5, replace it with the [updated file](../zha/bath_door.py) and restart Home Assistant once. This change keeps the existing entity and pairing, with no sensor firmware update or periodic polling.
+
 The battery and voltage entities share one voltage report. ZHA estimates charge linearly from 0% at 2000 mV to 100% at 3000 mV. Each 100 mV step changes the estimate by 10 percentage points. Readings outside that range stay at 0% or 100%.
 
 Voltage shows the measured supply in 100 mV steps. To check the last sample, open **Manage Zigbee device** and read `battery_voltage` (0x0020) in the Power Configuration cluster on endpoint 1. A value of `33` means 3300 mV. Reading this attribute returns the stored sample. The sensor measures again on reconnect and once an hour.
 
-Tested with ZHA 2.5.2 and zha-quirks 2.5.1. Older versions without `QuirkBuilder.replaces_entity` cannot load this quirk.
+Tested offline with ZHA 2.5.2, zigpy 2.5.2 and zha-quirks 2.5.1. The quirk requires `QuirkBuilder.adds_entity` and `QuirkBuilder.replaces_entity`.
 
 ## Adjust transmit power in ZHA
 
