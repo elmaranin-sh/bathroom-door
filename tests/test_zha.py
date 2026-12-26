@@ -46,6 +46,7 @@ async def check(inputs):
     cfg = settings[1, 0xFC44, True]
     assert cfg.bind and set(cfg.attributes) == {"tx_power", "uptime", "reset_reason"}
     assert all(a.read_on_startup and a.reporting for a in cfg.attributes.values())
+    assert cfg.attributes["uptime"].reporting == ReportingConfig(60, 3600, 3600)
     assert settings[1, 1, True].attributes["battery_voltage"].reporting == ReportingConfig(60, 21600, 1)
     assert settings[1, 15, True].attributes["present_value"].reporting == ReportingConfig(0, 3600, 1)
     await dev._add_pending_entities(emit_event=False)
@@ -65,8 +66,10 @@ async def check(inputs):
     records, options = cluster._configure_reporting.await_args
     assert options["manufacturer"] == 0xFFF1
     assert {r.attrid: (r.datatype, r.max_interval) for r in records[0]} == {
-        0: (0x28, 21600), 1: (0x23, 300), 2: (0x30, 21600)
+        0: (0x28, 21600), 1: (0x23, 3600), 2: (0x30, 21600)
     }
+    uptime = next(r for r in records[0] if r.attrid == 1)
+    assert (uptime.min_interval, uptime.reportable_change) == (60, 3600)
     control = {e._attribute_name: e for e in entities if getattr(e, "_cluster", None) is cluster}
     assert set(control) == {"tx_power", "uptime", "reset_reason"}, control
     power = control["tx_power"]

@@ -195,7 +195,8 @@ class DoorBattery(Sensor):
         device_class=SensorDeviceClass.DURATION,
         unit="s",
         suggested_display_precision=0,
-        reporting_config=ReportingConfig(60, 300, 300),
+        # Uptime counts seconds. Match the change threshold to the hourly deadline.
+        reporting_config=ReportingConfig(60, 3600, 3600),
         translation_key="uptime",
         fallback_name="Uptime",
     )

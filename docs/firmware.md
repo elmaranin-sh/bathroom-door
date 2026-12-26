@@ -64,7 +64,7 @@ Allow time for the sensor to query for updates. Open **Firmware** on the device 
 
 For ZHA, copy `dist/zha-index.json` and the matching `.zigbee` file into `/config/zigbee_ota/`. Use `type: z2m_local` with `index_file: /config/zigbee_ota/zha-index.json` in place of the remote provider and URL above. Restart Home Assistant.
 
-For 1.1.5 the matching image is `FFF1-4244-01010500-BathDoor-E73.zigbee`. Install it from **Firmware** with stable power. After the sensor reconnects, [update the ZHA quirk and reconfigure](operation.md#adjust-transmit-power-in-zha). The new configuration cluster is on endpoint 1. The OTA endpoint, image type and partition layout are unchanged.
+For 1.1.6 the matching image is `FFF1-4244-01010600-BathDoor-E73.zigbee`. Install it from **Firmware** with stable power. If the running firmware is already 1.1.6 or newer, [tap once before starting an update](operation.md#send-commands-to-a-sleeping-sensor). Keep the existing pairing. To enable hourly uptime reports, [update the ZHA quirk and reconfigure](operation.md#set-up-zha-in-home-assistant). The OTA endpoint, image type and partition layout are unchanged.
 
 For Zigbee2MQTT, copy `dist/index.json` and its matching `.zigbee` file next to the Zigbee2MQTT configuration file. Keep the firmware filename intact and select that index on the device's OTA page.
 
@@ -76,7 +76,9 @@ After upgrading from 1.0, install the current converter, re-interview the device
 
 MCUboot uses a 448 KiB primary slot and a 444 KiB download slot in the module's 1 MiB flash. The extra 4 KiB sector supports image swapping. Both slots end before the Zigbee network data and download settings. A trial firmware confirms itself after joining the network. Before mounting the sensor, test an OTA upgrade to a higher version and verify the firmware ID, pairing, contact and voltage after reboot.
 
-## Recovery in 1.1.5
+## Power and recovery
+
+In 1.1.6 the application cancels the ZBOSS diagnostic alarm at startup following Nordic KRKNWK-22734. The application hardware watchdog remains enabled. See the [polling and current checks](verification-1.1.6.md) before estimating cell life.
 
 The application starts a 60-second hardware watchdog in main. It retries settings and input initialization after 1, 2 and 4 seconds. Persistent failure or a failed OTA client startup leaves the watchdog running. A watchdog setup error requests a software restart after 30 seconds. Fatal kernel errors request a reboot.
 

@@ -18,6 +18,9 @@ LOG_MODULE_REGISTER(bath_door);
 #define SERVER ZB_ZCL_CLUSTER_SERVER_ROLE
 #define MSEC_PER_MIN (SEC_PER_MIN * MSEC_PER_SEC)
 #define MSEC_PER_HOUR (SEC_PER_HOUR * MSEC_PER_SEC)
+#define IDLE_POLL_MS (60 * MSEC_PER_SEC)
+#define ACTIVE_POLL_MS (2 * MSEC_PER_SEC)
+#define ACTIVE_WINDOW_MS (2 * MSEC_PER_MIN)
 
 BUILD_ASSERT(ZB_MILLISECONDS_TO_BEACON_INTERVAL(30 * MSEC_PER_MIN) < ZB_HALF_MAX_TIME_VAL);
 
@@ -209,6 +212,20 @@ static void queue_voltage(struct k_work *work)
 	}
 }
 
+/* Only the Zigbee thread changes polling. A parent can discard queued
+ * commands well before the next idle poll. Stay reachable during setup.
+ */
+static int64_t active_poll_until;
+
+static void open_poll_window(void)
+{
+	/* OTA blocks extend the deadline without restarting the poll timer. */
+	if (!active_poll_until) {
+		zb_zdo_pim_set_long_poll_interval(ACTIVE_POLL_MS);
+	}
+	active_poll_until = k_uptime_get() + ACTIVE_WINDOW_MS;
+}
+
 /* Only a callback that actually executes on the Zigbee thread can feed the
  * watchdog. Keep checking while unpaired or offline, independent of RF traffic.
  */
@@ -219,6 +236,13 @@ static K_WORK_DELAYABLE_DEFINE(health_work, queue_health_check);
 
 static void health_check(zb_cb_param_t unused)
 {
+	/* Reuse this wakeup instead of scheduling a separate expiry alarm. */
+	if (active_poll_until && k_uptime_get() >= active_poll_until) {
+		active_poll_until = 0;
+		if (ZB_JOINED()) {
+			zb_zdo_pim_set_long_poll_interval(IDLE_POLL_MS);
+		}
+	}
 	door_update_uptime();
 	/* A missing TX completion can strand a write even with a live scheduler. */
 	if (!door_power_pending()) {
@@ -284,7 +308,9 @@ static void button_action(zb_cb_param_t reset)
 	}
 	if (disconnected_at >= 0) {
 		retry_join(0);
-	} else if (!ZB_JOINED()) {
+	} else if (ZB_JOINED()) {
+		open_poll_window();
+	} else {
 		wait_for_pairing = false;
 		if (zb_bdb_is_factory_new()) {
 			if (bdb_start_top_level_commissioning(ZB_BDB_NETWORK_STEERING_ONLY)) {
@@ -331,6 +357,9 @@ static void device_command(zb_cb_param_t param)
 	zb_bufid_t buf = (zb_bufid_t)param;
 	zb_zcl_device_callback_param_t *cb = ZB_BUF_GET_PARAM(buf, zb_zcl_device_callback_param_t);
 	if (cb->device_cb_id == ZB_ZCL_OTA_UPGRADE_VALUE_CB_ID) {
+		if (ZB_JOINED()) {
+			open_poll_window();
+		}
 		zigbee_fota_zcl_cb(buf);
 	} else {
 		cb->status = RET_NOT_IMPLEMENTED;
@@ -346,6 +375,8 @@ void zboss_signal_handler(zb_cb_param_t param)
 
 	zigbee_fota_signal_handler(buf);
 	if (sig == ZB_ZDO_SIGNAL_SKIP_STARTUP) {
+		/* Nordic KRKNWK-22734. Only cancel the stack's periodic diagnostic alarm. */
+		(void)ZB_SCHEDULE_APP_ALARM_CANCEL(zb_diag_core_watchdog, ZB_ALARM_ANY_PARAM);
 		/* Resume after per-channel TX setup, and a tap for factory-new units. */
 		deferred_start = buf;
 		door_apply_startup_power();
@@ -382,6 +413,9 @@ void zboss_signal_handler(zb_cb_param_t param)
 		stop_retries();
 		read_contact(0);
 		if (ZB_JOINED()) {
+			/* ZBOSS restores its default poll interval during joining. */
+			active_poll_until = 0;
+			open_poll_window();
 			/* The contact may have changed while reports could not be delivered. */
 			zb_zcl_mark_attr_for_reporting(CONTACT_EP, ZB_ZCL_CLUSTER_ID_BINARY_INPUT,
 						       SERVER, ZB_ZCL_ATTR_BINARY_INPUT_PRESENT_VALUE_ID);
