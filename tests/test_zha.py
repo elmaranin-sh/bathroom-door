@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import zhaquirks
 from zha.const import STATE_CHANGED
+from zha.exceptions import ZHAException
 from zha.quirks import DEVICE_REGISTRY
 from zha.zigbee.cluster_config import aggregate_cluster_configs
 from zha.zigbee.device import BaseDevice
@@ -37,8 +38,14 @@ def resolve(gateway, model, inputs):
     return DEVICE_REGISTRY.resolve(device)
 
 
+def send_report(cluster, data):
+    header = b"\x1c\xf1\xff" if cluster.cluster_id == 0xFC44 else b"\x18"
+    cluster.handle_message(*cluster.deserialize(header + b"\x01\x0a" + data))
+
+
 async def check(inputs):
     gateway = MagicMock()
+    gateway.async_create_background_task.side_effect = asyncio.create_task
     raw = resolve(gateway, "BathDoor-E73", inputs)
     dev = BaseDevice.new(raw, gateway)
     dev._discover_new_entities()
@@ -73,13 +80,12 @@ async def check(inputs):
     control = {e._attribute_name: e for e in entities if getattr(e, "_cluster", None) is cluster}
     assert set(control) == {"tx_power", "uptime", "reset_reason"}, control
     power = control["tx_power"]
+    assert power.unique_id == f"{raw.ieee}-1-tx_power"
     assert (power.native_min_value, power.native_max_value, power.native_step) == (-8, 8, 4)
     assert power.native_unit_of_measurement == "dBm"
 
     def report(cid, data):
-        c = clusters[cid]
-        header = b"\x1c\xf1\xff" if cid == 0xFC44 else b"\x18"
-        c.handle_message(*c.deserialize(header + b"\x01\x0a" + data))
+        send_report(clusters[cid], data)
 
     for v in (0, 1, 0):
         report(15, bytes([0x55, 0, 0x10, v]))
@@ -100,12 +106,21 @@ async def check(inputs):
     cluster.write_attributes_raw = AsyncMock(
         return_value=[[foundation.WriteAttributesStatusRecord(status=foundation.Status.SUCCESS)]]
     )
+    cluster.read_attributes_raw = AsyncMock()
+    if 0xFC44 not in inputs:
+        # Legacy sensor with a cached interview and no automatic check-ins.
+        clusters[0].update_attribute(0x4000, "1.1.7")
+        power._awake_until = 0
     for dbm in (-8, -4, 0, 4, 8):
+        cluster.read_attributes_raw.return_value = read_response(cluster, 0, dbm)
         await power.async_set_native_value(dbm)
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            await power._sender
         args, kwargs = cluster.write_attributes_raw.await_args
         assert kwargs["manufacturer_code"] == 0xFFF1
         assert args[0][0].serialize() == bytes([0, 0, 0x28, dbm & 255])
         assert power.native_value == dbm
+        assert power.state.delivery_status == "confirmed"
     await asyncio.sleep(0)
 
 
@@ -117,6 +132,125 @@ def read_response(cluster, attr_id, value):
         value=foundation.TypeValue(type=attr.zcl_type, value=attr.type(value)),
     )
     return [[record]]
+
+
+async def check_deferred_power():
+    gateway = MagicMock()
+    gateway.async_create_background_task.side_effect = asyncio.create_task
+    raw = resolve(gateway, "BathDoor-E73", [0, 15, 1, 0xFC44])
+    clusters = raw.endpoints[1].in_clusters
+    cluster = clusters[0xFC44]
+    cluster.update_attribute(0, -4)
+    clusters[15].update_attribute(0x55, 1)
+    dev = BaseDevice.new(raw, gateway)
+    dev._discover_new_entities()
+    await dev._add_pending_entities(emit_event=False)
+    (power,) = (e for e in dev.platform_entities.values() if e.fallback_name == "Transmit power")
+    states = []
+    power.on_event(STATE_CHANGED, lambda event: states.append(power.state.extra_state_attributes))
+    success = [[foundation.WriteAttributesStatusRecord(status=foundation.Status.SUCCESS)]]
+    write = cluster.write_attributes_raw = AsyncMock(return_value=success)
+    read = cluster.read_attributes_raw = AsyncMock(side_effect=TimeoutError())
+    hourly = bytes.fromhex("03002001")
+    contact = bytes.fromhex("55001000")
+
+    await power.async_set_native_value(4)
+    first = power._expiry
+    assert states[-1] == {"pending_dbm": 4, "delivery_status": "queued"}
+    await power.async_set_native_value(-8)
+    assert first.cancelled()
+    try:
+        await power.async_set_native_value(3)
+    except ZHAException:
+        pass
+    else:
+        raise AssertionError("Invalid level accepted")
+    cluster.update_attribute(3, 2)  # Cached window, never a live check-in
+    send_report(cluster, bytes.fromhex("0100233c000000"))
+    send_report(clusters[15], bytes.fromhex("55001001"))  # Unchanged contact
+    assert power._sender is None and power.state.delivery_status == "queued"
+    assert power.state.pending_dbm == -8 and power.native_value == -4
+
+    # A quiet door still gets delivery. An acknowledgement alone cannot confirm.
+    send_report(cluster, hourly)
+    send_report(cluster, hourly)
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        await power._sender
+    assert write.await_count == read.await_count == 1
+    assert write.await_args.args[0][0].serialize() == bytes.fromhex("000028f8")
+    assert power.native_value == -4 and power.state.delivery_status == "queued"
+    send_report(cluster, bytes.fromhex("000028f8"))
+    assert states[-1] == {"pending_dbm": None, "delivery_status": "confirmed"}
+
+    power._awake_until = 0
+    await power.async_set_native_value(0)
+    raw.ota_in_progress = True
+    send_report(cluster, hourly)
+    assert power._sender.done() and write.await_count == 1
+    raw.ota_in_progress = False
+    write.side_effect = TimeoutError()
+    for signal in (contact, hourly, hourly):
+        send_report(clusters[15] if signal == contact else cluster, signal)
+        await power._sender
+    send_report(cluster, hourly)
+    assert write.await_count == 4 and power.state.delivery_status == "unconfirmed"
+    assert power.state.pending_dbm is None and power.native_value == -8
+
+    write.side_effect = None
+    write.return_value = [[foundation.WriteAttributesStatusRecord(
+        status=foundation.Status.INVALID_VALUE, attrid=0
+    )]]
+    await power.async_set_native_value(4)
+    await power._sender
+    assert power.state.delivery_status == "rejected" and power.state.pending_dbm is None
+
+    power._awake_until = 0
+    await power.async_set_native_value(8)
+    send_report(cluster, bytes.fromhex("03002000"))
+    assert power.state.delivery_status == "local_restore" and power.state.pending_dbm is None
+    loop = asyncio.get_running_loop()
+    with patch.object(loop, "call_later") as schedule:
+        await power.async_set_native_value(-4)
+        seconds, callback, status = schedule.call_args.args
+        assert seconds == 3 * 3600
+        callback(status)
+        schedule.return_value.cancel.assert_called_once()
+    assert power.state.delivery_status == "expired"
+    assert power.state.pending_dbm is None and write.await_count == 5
+
+    # Supersede an in-flight write and confirm only the new request.
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_write(attrs, **kwargs):
+        started.set()
+        await release.wait()
+        send_report(cluster, attrs[0].serialize())
+        return success
+
+    write.side_effect = delayed_write
+    await power.async_set_native_value(4)
+    send_report(cluster, bytes.fromhex("03002002"))
+    await started.wait()
+    await power.async_set_native_value(0)
+    # A report preceding the replacement write must not cancel it.
+    send_report(cluster, bytes.fromhex("00002800"))
+    assert power.state.pending_dbm == 0
+    release.set()
+    await power._sender
+    assert write.await_count == 7 and power.native_value == 0
+    assert power.state.delivery_status == "confirmed"
+
+    started.clear()
+    release.clear()
+    await power.async_set_native_value(8)
+    await started.wait()
+    timer = power._expiry
+    await power.on_remove()
+    assert timer.cancelled() and power._sender.cancelled()
+    send_report(cluster, hourly)
+    send_report(clusters[15], bytes.fromhex("55001001"))
+    await asyncio.sleep(0)
+    assert write.await_count == 8
 
 
 async def check_firmware(stale_on_startup):
@@ -197,6 +331,8 @@ async def main():
     await check([0, 15, 1])  # Cached 1.1.4 interview
     await check([0, 15, 1, 0xFC44])
     print("ZHA discovery, reporting, diagnostics, signed TX writes and model isolation passed")
+    await asyncio.wait_for(check_deferred_power(), 5)
+    print("Deferred TX, hourly and door delivery, retries, confirmation and cleanup passed")
     await check_firmware(stale_on_startup=False)
     await check_firmware(stale_on_startup=True)
     print("Automatic post-OTA and cached firmware refresh, retry and cleanup passed")

@@ -1,6 +1,6 @@
 # Build, flash and update the firmware
 
-**Before flashing or updating to 1.1.7**, confirm the [REG1 filter and supply wiring](wiring.md#reg1-dcdc-requirements). This release targets the E73-2G4M08S1C with its onboard filter.
+**Before flashing or updating to 1.1.7 or later**, confirm the [REG1 filter and supply wiring](wiring.md#reg1-dcdc-requirements). This release targets the E73-2G4M08S1C with its onboard filter.
 
 ## Build
 
@@ -60,13 +60,17 @@ zha:
           url: https://raw.githubusercontent.com/elmaranin-sh/zigbee-ota-index/main/index.json
 ```
 
-Allow time for the sensor to query for updates. Open **Firmware** on the device page. On 1.1.6 or later, [tap once](operation.md#send-commands-to-a-sleeping-sensor) before starting the update. Keep power stable. After it restarts, check **Installed firmware** and move the magnet to verify both contact states. Keep the existing pairing, transmit power and 1.1.6 ZHA quirk. This update needs no reconfiguration.
+Allow time for the sensor to query for updates. Open **Firmware** on the device page and start the update on stable power. After restart, check **Installed firmware**, retained transmit power and both door states.
+
+When upgrading a sleeping 1.1.6 or 1.1.7 sensor remotely, the initial OTA notification can miss its one-minute poll. If the attempt times out before transfer starts, retry at a different point in the minute. Those versions lack the short receive window after door changes. Once OTA traffic reaches the sensor, it extends fast polling automatically. From 1.1.8 onward you can start an update immediately after a door change. The deferred transmit power queue does not schedule OTA.
+
+For deferred control, [install the matching ZHA quirk](operation.md#set-up-zha-in-home-assistant). The check-in uses the existing diagnostic binding. A paired sensor already reporting uptime can keep its configuration.
 
 ### Test a local build
 
 For ZHA, copy `dist/zha-index.json` and the matching `.zigbee` file into `/config/zigbee_ota/`. Use `type: z2m_local` with `index_file: /config/zigbee_ota/zha-index.json` in place of the remote provider and URL above. Restart Home Assistant.
 
-For 1.1.7 the matching image is `FFF1-4244-01010700-BathDoor-E73.zigbee`. Follow the update steps above. If you still use the older five-minute uptime interval, [update the ZHA quirk and reconfigure](operation.md#set-up-zha-in-home-assistant) to enable hourly reports. The OTA endpoint, image type and partition layout are unchanged.
+For 1.1.8 the matching image is `FFF1-4244-01010800-BathDoor-E73.zigbee`. Follow the update steps above and the [deferred control checks](verification-1.1.8.md). The OTA endpoint, image type and partition layout are unchanged.
 
 For Zigbee2MQTT, copy `dist/index.json` and its matching `.zigbee` file next to the Zigbee2MQTT configuration file. Keep the firmware filename intact and select that index on the device's OTA page.
 
@@ -90,4 +94,4 @@ Only the Zigbee callback feeds the watchdog, every 15 seconds, including while u
 
 The signed byte `door/tx` uses the existing Zephyr settings partition at `0xf9000`. ZBOSS keeps its network storage at `0xf0000`. Missing or unsupported power values select 0 dBm. Before commissioning, the sensor sets every enabled channel (11–26). A changed value is saved only after the full sequence succeeds. After three failed attempts it restarts to reload persisted settings. A rollback to 1.1.4 ignores this key. Preserve the settings partition for subsequent upgrades.
 
-See the [1.1.5 verification record](verification-1.1.5.md) for the current hardware test status.
+See the [1.1.5 verification record](verification-1.1.5.md) for transmit power checks and the [1.1.8 verification record](verification-1.1.8.md) for deferred delivery.

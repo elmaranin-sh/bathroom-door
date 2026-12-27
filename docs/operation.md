@@ -4,11 +4,13 @@ Choose the integration that manages your Zigbee network. Both use the same firmw
 
 ## Send commands to a sleeping sensor
 
-Starting with 1.1.6, **briefly tap once** before a live read, a settings change, **Reconfigure** or an OTA update. While connected, the sensor polls its parent every two seconds for at least two minutes after a tap, join or reconnect. OTA blocks extend this window automatically. The next 15-second health check after the window expires restores one poll per minute.
+**For transmit power, set the value in ZHA and leave the sensor alone.** With firmware 1.1.8 and the [updated quirk](../zha/bath_door.py), the next door change or automatic hourly check-in triggers delivery. The sensor can stay behind a closed door. A missed check-in or a lost link can delay delivery.
 
-An idle sensor can miss a request because its parent may discard the message before the next poll. Tap once and retry. A five-second hold resets pairing. During an outage, a short tap still requests a [retry](#recover-after-a-network-outage).
+The sensor polls its Zigbee parent every 60 seconds when idle. The parent can discard a command before that poll. These polls are invisible to the HA queue. Door changes still trigger immediate reporting after 10 ms of debounce. The sensor also sends a check-in when it takes the hourly battery sample, even if voltage and contact are unchanged.
 
-Door changes wake the sensor immediately. The firmware samples the input after 10 ms of debounce. The current ZHA quirk requests hourly reports for uptime and an unchanged contact. Parent polls do not refresh these entities. A longer idle interval may delay detection of a lost parent.
+For a **live read**, **Reconfigure** or **OTA**, have the HA action ready and start it immediately after opening or closing the door. These actions run directly and can time out. On 1.1.8 a door change or hourly check-in switches polling to every two seconds for at least eight seconds. Joining or reconnecting opens a two-minute window. Incoming OTA traffic extends it. The next 15-second health check after expiry restores idle polling.
+
+A short button tap is an emergency way to open a two-minute window or [retry during an outage](#recover-after-a-network-outage). Holding for five seconds resets pairing.
 
 ## Set up ZHA in Home Assistant
 
@@ -20,7 +22,7 @@ Door changes wake the sensor immediately. The firmware samples the input after 1
      custom_quirks_path: /config/custom_zha_quirks
    ```
 
-3. Restart Home Assistant. For an already paired sensor, open its ZHA device page, briefly tap the sensor button once and select **Reconfigure**. This applies the hourly uptime interval in place of five minutes. Updating the quirk works with firmware 1.1.5 or later. A firmware update alone leaves existing reporting settings in place.
+3. Restart Home Assistant and [upgrade the paired sensor to 1.1.8](firmware.md#update-over-zigbee). If ZHA already gets hourly uptime and door reports, keep the current pairing and configuration. If these reports are missing or uptime still reports every five minutes, open the device page and select **Reconfigure** immediately after a door change. This binds the diagnostic cluster and applies hourly reporting.
 4. For a new sensor, start adding a device in ZHA, insert the battery and briefly tap the button. If the sensor is still paired to a different Zigbee network, [reset it](#factory-reset) before the short tap.
 
 The v2 quirk matches manufacturer `DIY` and model `BathDoor-E73`. Check that the door entity shows **Closed** with the magnet nearby and **Open** when it moves away.
@@ -28,8 +30,6 @@ The v2 quirk matches manufacturer `DIY` and model `BathDoor-E73`. Check that the
 The **Installed firmware** diagnostic reads the version string from endpoint 1, Basic cluster, `sw_build_id` (0x4000). The separate **Firmware** entity on endpoint 2 tracks OTA updates. Its status can be **Unknown** even when the installed version is known.
 
 The current quirk checks the OTA client's **installed** version when the diagnostic loads and when the sensor sends its version. If the versions disagree, ZHA reads the build string automatically and retries once after 15 seconds if needed. The diagnostic keeps its last reading if the sensor misses both requests. A later OTA version message can trigger another check. Available updates and downloads alone leave the displayed version unchanged.
-
-If you installed the quirk bundled with 1.1.5, replace it with the [updated file](../zha/bath_door.py) and restart Home Assistant once. This change keeps the existing entity and pairing, with no sensor firmware update or periodic polling.
 
 The battery and voltage entities share one voltage report. ZHA estimates charge linearly from 0% at 2000 mV to 100% at 3000 mV. Each 100 mV step changes the estimate by 10 percentage points. Readings outside that range stay at 0% or 100%.
 
@@ -39,11 +39,23 @@ Tested offline with ZHA 2.5.2, zigpy 2.5.2 and zha-quirks 2.5.1. The quirk requi
 
 ## Adjust transmit power in ZHA
 
-For a paired 1.1.4 device, [install 1.1.5 or later](firmware.md#test-a-local-build) on a stable supply. After the update, replace `/config/custom_zha_quirks/bath_door.py` with the [new quirk](../zha/bath_door.py), restart Home Assistant, tap once and select **Reconfigure** on the sensor page. Keep the existing pairing. The quirk supplies the new cluster even with a cached 1.1.4 interview. Older firmware cannot answer requests to this cluster.
+Use the [setup steps above](#set-up-zha-in-home-assistant). Firmware 1.1.5–1.1.7 has a best-effort immediate write path when the quirk recognizes the old build. Reliable scheduled receive windows require 1.1.8. The quirk supplies the control cluster even for cached 1.1.4 interviews.
 
 On the ZHA device page, open **Configuration → Transmit power**. Choose **−8, −4, 0, +4 or +8 dBm**. The first boot defaults to **0 dBm**. Start there, then try −4 dBm while checking both open and close reports at the installed location. A weaker link may require more retries. The setting controls only the E73 transmitter. It leaves the coordinator and receiver unchanged.
 
-Change one step at a time. ZHA can acknowledge a write before the sensor finishes applying it. Leave power connected for several seconds, then read the setting back. The sensor saves a change after all selected channels succeed. It restores the value after a battery change. If the link becomes unreliable, **tap the button three times within two seconds** to restore 0 dBm and keep the pairing. A five-second hold erases pairing.
+The number shows the last value reported or read from the sensor. In **Developer Tools → States**, find the transmit power number and check `pending_dbm` and `delivery_status`. A new choice replaces an unsent one. The quirk keeps the request in memory for up to three hours. Restarting HA or unloading ZHA clears it.
+
+| Status | Meaning |
+|---|---|
+| `idle` | No request since startup. |
+| `queued` | Waiting for the next receive window. Delivery pauses during OTA. |
+| `sending` | A write is in progress or awaiting confirmation. |
+| `confirmed` | A fresh report or uncached read matched the request. |
+| `rejected` | The sensor returned a write error. |
+| `unconfirmed`, `expired` | Three attempts or the time limit elapsed. The write may have arrived. Check the next report before retrying. |
+| `local_restore` | The sensor reported an emergency restore, clearing the queue. |
+
+Change one step at a time. Confirmation verifies the exposed setting. The sensor saves it after applying all selected channels. Allow several seconds before removing power. If the link becomes unreliable, **three taps within two seconds** restore 0 dBm while retaining pairing.
 
 ## Check whether the sensor restarted
 
@@ -54,6 +66,7 @@ In **Manage Zigbee device**, select endpoint 1, cluster `door_control` (`0xFC44`
 | `tx_power` (0x0000) | Requested signed dBm setting. Actual RF output requires measurement. |
 | `uptime` (0x0001) | Seconds since boot, refreshed locally every 15 seconds. ZHA normally receives an hourly report after configuration. |
 | `reset_reason` (0x0002) | Last boot cause. **Watchdog** means a feed deadline was missed. **Software reset** can follow an update or a fatal error. **Power-on or brownout** means no specific reset flag was set. The nRF52840 cannot distinguish those two cases here. |
+| `check_in` (0x0003) | Firmware 1.1.8 reports 1 for an hourly window, 2 for a long window and 0 for emergency restore. Only live reports signal a window. |
 
 If reports stop, record the time, last uptime, any live reads and VDD at pads 19 and 21 before touching the button or battery. Wait at least a minute plus rejoin time. A battery removal changes the next reset indication. If uptime advances while contact reports are missing, check the signal at pad 30 and the Binary Input attribute directly.
 

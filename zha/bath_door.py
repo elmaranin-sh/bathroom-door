@@ -1,10 +1,13 @@
 """ZHA v2 quirk for the DIY BathDoor-E73 door contact."""
 
 import asyncio
+from dataclasses import dataclass
 
 from zha.application.platforms import AttrConfig, ClusterConfig, EntityCategory
 from zha.application.platforms.binary_sensor import BinaryInput
+from zha.application.platforms.number import NumberConfigurationEntity, NumberState
 from zha.application.platforms.sensor import Battery, Sensor
+from zha.exceptions import ZHAException
 from zhaquirks.builder import (
     PERCENTAGE,
     BinarySensorDeviceClass,
@@ -16,6 +19,7 @@ from zhaquirks.builder import (
 )
 from zhaquirks.clusters import CustomCluster
 import zigpy.types as t
+from zigpy.exceptions import ZigbeeException
 from zigpy.zcl import (
     AttributeReadEvent,
     AttributeReportedEvent,
@@ -25,7 +29,7 @@ from zigpy.zcl import (
 from zigpy.zcl.clusters.general import Basic
 from zigpy.zcl.clusters.general import BinaryInput as BinaryInputCluster
 from zigpy.zcl.clusters.general import Ota, PowerConfiguration
-from zigpy.zcl.foundation import BaseAttributeDefs, ZCLAttributeDef
+from zigpy.zcl.foundation import BaseAttributeDefs, Status, ZCLAttributeDef
 
 
 class DoorControl(CustomCluster):
@@ -44,6 +48,160 @@ class DoorControl(CustomCluster):
         reset_reason = ZCLAttributeDef(
             id=2, type=t.enum8, access="rp", manufacturer_code=0xFFF1
         )
+        check_in = ZCLAttributeDef(
+            id=3, type=t.uint8_t, access="r", manufacturer_code=0xFFF1
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class PowerState(NumberState):
+    pending_dbm: int | None
+    delivery_status: str
+
+
+class TransmitPower(NumberConfigurationEntity):
+    """Keep only the latest request and send it during a receive window."""
+
+    _attribute_name = "tx_power"
+    _attr_extra_state_attribute_names = {"pending_dbm", "delivery_status"}
+    _server_cluster_config = {
+        DoorControl.cluster_id: ClusterConfig(
+            bind=True,
+            attributes={
+                DoorControl.AttributeDefs.tx_power: AttrConfig(
+                    read_on_startup=True, reporting=ReportingConfig(0, 21600, 1)
+                ),
+            },
+        )
+    }
+
+    _pending: int | None = None
+    _status = "idle"
+    _attempts = 0
+    _awake_until = 0.0
+    _sender: asyncio.Task | None = None
+    _expiry: asyncio.TimerHandle | None = None
+
+    @property
+    def state(self) -> PowerState:
+        return PowerState(
+            **vars(super().state),
+            pending_dbm=self._pending,
+            delivery_status=self._status,
+        )
+
+    def on_add(self) -> None:
+        super().on_add()
+        contact = self.cluster.endpoint.in_clusters.get(BinaryInputCluster.cluster_id)
+        if contact is not None:
+            self._last_contact = contact.get("present_value")
+            self._on_remove_callbacks.append(
+                contact.on_event(AttributeReportedEvent.event_type, self._contact_report)
+            )
+        self._on_remove_callbacks.append(self._cancel_expiry)
+
+    def _cancel_expiry(self) -> None:
+        if self._expiry is not None:
+            self._expiry.cancel()
+            self._expiry = None
+
+    def _finish(self, status: str) -> None:
+        self._cancel_expiry()
+        self._pending = None
+        self._status = status
+        self.maybe_emit_state_changed_event()
+
+    def _contact_report(self, event: AttributeReportedEvent) -> None:
+        # Unchanged periodic reports don't open a window.
+        if event.attribute_name == "present_value" and event.value != self._last_contact:
+            self._last_contact = event.value
+            self._wake(5)
+
+    def handle_attribute_updated(self, event) -> None:
+        if isinstance(event, AttributeReportedEvent) and event.attribute_name == "check_in":
+            if event.value == 0:
+                self._awake_until = 0
+                self._finish("local_restore")
+            elif event.value in (1, 2):
+                # Leave time for the parent poll at the end of each window.
+                self._wake(5 if event.value == 1 else 110)
+        elif (
+            self._pending is not None
+            and self._attempts > 0
+            and event.attribute_name == "tx_power"
+            and isinstance(event, (AttributeReportedEvent, AttributeReadEvent))
+            and event.value == self._pending
+        ):
+            self._finish("confirmed")
+        else:
+            super().handle_attribute_updated(event)
+
+    def _wake(self, seconds: int) -> None:
+        self._awake_until = max(self._awake_until, asyncio.get_running_loop().time() + seconds)
+        self._send_pending()
+
+    async def async_set_native_value(self, value: float) -> None:
+        if value not in (-8, -4, 0, 4, 8):
+            raise ZHAException("Choose −8, −4, 0, +4 or +8 dBm")
+        self._cancel_expiry()
+        self._pending = int(value)
+        self._attempts = 0
+        self._status = "queued"
+        loop = asyncio.get_running_loop()
+        self._expiry = loop.call_later(3 * 3600, self._finish, "expired")
+        self.maybe_emit_state_changed_event()
+        self._send_pending()
+
+    def _can_send(self) -> bool:
+        if self.device.device.ota_in_progress:
+            return False
+        if asyncio.get_running_loop().time() < self._awake_until:
+            return True
+        # Only known legacy builds need a best-effort immediate attempt.
+        build = self.cluster.endpoint.in_clusters[Basic.cluster_id].get("sw_build_id")
+        return build in ("1.1.5", "1.1.6", "1.1.7") and self.cluster.get("check_in") is None
+
+    def _send_pending(self) -> None:
+        if self._pending is None or not self._can_send():
+            return
+        if self._sender is not None and not self._sender.done():
+            return
+        task = self.device.gateway.async_create_background_task(
+            self._deliver(), name=f"Send {self.unique_id}"
+        )
+        self._sender = task
+        self._tracked_tasks.append(task)
+        task.add_done_callback(self._tracked_tasks.remove)
+
+    async def _deliver(self) -> None:
+        while self._pending is not None and self._can_send():
+            target = self._pending
+            # Each request owns a distinct timer, even for the same dBm level.
+            request = self._expiry
+            self._attempts += 1
+            self._status = "sending"
+            self.maybe_emit_state_changed_event()
+            try:
+                # A ZCL acknowledgement can precede the actual radio change.
+                (records,) = await self.cluster.write_attributes(
+                    {"tx_power": target}, update_cache=False
+                )
+                if self._expiry is request and any(r.status != Status.SUCCESS for r in records):
+                    self._finish("rejected")
+                    return
+                if self._expiry is request:
+                    await asyncio.sleep(2)
+                if self._expiry is request and not self.device.device.ota_in_progress:
+                    await self.cluster.read_attributes(["tx_power"], allow_cache=False)
+            except (TimeoutError, ZigbeeException):
+                self.debug("No confirmation for TX power %s", target)
+            if self._expiry is request:
+                if self._attempts >= 3:
+                    self._finish("unconfirmed")
+                else:
+                    self._status = "queued"
+                    self.maybe_emit_state_changed_event()
+                return
 
 
 RESET_REASONS = {
@@ -127,7 +285,7 @@ class DoorContact(BinaryInput):
         DoorControl.cluster_id: ClusterConfig(
             attributes={
                 attr: AttrConfig(read_on_startup=True)
-                for attr in DoorControl.AttributeDefs
+                for attr in (DoorControl.AttributeDefs.uptime, DoorControl.AttributeDefs.reset_reason)
             }
         ),
         BinaryInputCluster.cluster_id: ClusterConfig(
@@ -177,14 +335,16 @@ class DoorBattery(Sensor):
     QuirkBuilder("DIY", "BathDoor-E73")
     # Also add the cluster to devices whose cached interview predates 1.1.5.
     .adds(DoorControl, endpoint_id=1)
-    .number(
-        attribute_name="tx_power",
+    .adds_entity(
+        TransmitPower,
+        endpoint_id=1,
         cluster_id=DoorControl.cluster_id,
+        unique_id_suffix="tx_power",
+        force_create=True,
         min_value=-8,
         max_value=8,
         step=4,
         unit="dBm",
-        reporting_config=ReportingConfig(0, 21600, 1),
         translation_key="tx_power",
         fallback_name="Transmit power",
     )

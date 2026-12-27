@@ -21,6 +21,7 @@ LOG_MODULE_REGISTER(bath_door);
 #define IDLE_POLL_MS (60 * MSEC_PER_SEC)
 #define ACTIVE_POLL_MS (2 * MSEC_PER_SEC)
 #define ACTIVE_WINDOW_MS (2 * MSEC_PER_MIN)
+#define REPLY_WINDOW_MS (8 * MSEC_PER_SEC)
 
 BUILD_ASSERT(ZB_MILLISECONDS_TO_BEACON_INTERVAL(30 * MSEC_PER_MIN) < ZB_HALF_MAX_TIME_VAL);
 
@@ -156,10 +157,36 @@ static void retry_join(zb_cb_param_t unused)
 					   ZB_MILLISECONDS_TO_BEACON_INTERVAL(10 * MSEC_PER_MIN)));
 }
 
+/* Only the Zigbee thread changes polling. A parent can discard queued
+ * commands well before the next idle poll. Stay reachable during setup.
+ */
+static int64_t active_poll_until;
+
+static void open_poll_window(int64_t duration_ms)
+{
+	/* OTA blocks extend the deadline without restarting the poll timer. */
+	if (!active_poll_until) {
+		zb_zdo_pim_set_long_poll_interval(ACTIVE_POLL_MS);
+	}
+	active_poll_until = MAX(active_poll_until, k_uptime_get() + duration_ms);
+}
+
+static bool restore_pending;
+
+static void start_active_window(void)
+{
+	open_poll_window(ACTIVE_WINDOW_MS);
+	door_check_in(restore_pending ? DOOR_RESTORE : DOOR_ACTIVE);
+	restore_pending = false;
+}
+
 static void read_contact(zb_cb_param_t unused)
 {
 	int level = gpio_pin_get_dt(&contact);
 	if (level >= 0 && level != closed) {
+		if (ZB_JOINED() && disconnected_at < 0 && !resetting) {
+			open_poll_window(REPLY_WINDOW_MS);
+		}
 		zb_uint8_t value = level != 0;
 		ZB_ZCL_SET_ATTRIBUTE(CONTACT_EP, ZB_ZCL_CLUSTER_ID_BINARY_INPUT, SERVER,
 			ZB_ZCL_ATTR_BINARY_INPUT_PRESENT_VALUE_ID, &value, ZB_FALSE);
@@ -185,10 +212,15 @@ static void contact_changed(const struct device *dev, struct gpio_callback *cb, 
 static void queue_voltage(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(voltage_work, queue_voltage);
 
-static void sample_voltage(zb_cb_param_t unused)
+static void sample_voltage(zb_cb_param_t after_join)
 {
 	if (!ZB_JOINED()) {
 		return;
+	}
+	/* Reuse the hourly sample even if the ADC fails. Joins already signalled. */
+	if (!after_join && disconnected_at < 0 && !resetting) {
+		open_poll_window(REPLY_WINDOW_MS);
+		door_check_in(DOOR_REPLY);
 	}
 
 	int16_t raw;
@@ -210,20 +242,6 @@ static void queue_voltage(struct k_work *work)
 	if (zigbee_schedule_callback(sample_voltage, 0) != RET_OK) {
 		k_work_reschedule(&voltage_work, K_MSEC(50));
 	}
-}
-
-/* Only the Zigbee thread changes polling. A parent can discard queued
- * commands well before the next idle poll. Stay reachable during setup.
- */
-static int64_t active_poll_until;
-
-static void open_poll_window(void)
-{
-	/* OTA blocks extend the deadline without restarting the poll timer. */
-	if (!active_poll_until) {
-		zb_zdo_pim_set_long_poll_interval(ACTIVE_POLL_MS);
-	}
-	active_poll_until = k_uptime_get() + ACTIVE_WINDOW_MS;
 }
 
 /* Only a callback that actually executes on the Zigbee thread can feed the
@@ -303,13 +321,14 @@ static void button_action(zb_cb_param_t reset)
 		taps = 0;
 	}
 	if (++taps == 3) {
+		restore_pending = true;
 		taps = 0;
 		door_default_power();
 	}
 	if (disconnected_at >= 0) {
 		retry_join(0);
 	} else if (ZB_JOINED()) {
-		open_poll_window();
+		start_active_window();
 	} else {
 		wait_for_pairing = false;
 		if (zb_bdb_is_factory_new()) {
@@ -358,7 +377,7 @@ static void device_command(zb_cb_param_t param)
 	zb_zcl_device_callback_param_t *cb = ZB_BUF_GET_PARAM(buf, zb_zcl_device_callback_param_t);
 	if (cb->device_cb_id == ZB_ZCL_OTA_UPGRADE_VALUE_CB_ID) {
 		if (ZB_JOINED()) {
-			open_poll_window();
+			open_poll_window(ACTIVE_WINDOW_MS);
 		}
 		zigbee_fota_zcl_cb(buf);
 	} else {
@@ -393,6 +412,7 @@ void zboss_signal_handler(zb_cb_param_t param)
 		resetting = false;
 		wait_for_pairing = result == RET_OK;
 		if (wait_for_pairing) {
+			restore_pending = false;
 			door_default_power();
 		}
 		stop_retries();
@@ -415,11 +435,11 @@ void zboss_signal_handler(zb_cb_param_t param)
 		if (ZB_JOINED()) {
 			/* ZBOSS restores its default poll interval during joining. */
 			active_poll_until = 0;
-			open_poll_window();
+			start_active_window();
 			/* The contact may have changed while reports could not be delivered. */
 			zb_zcl_mark_attr_for_reporting(CONTACT_EP, ZB_ZCL_CLUSTER_ID_BINARY_INPUT,
 						       SERVER, ZB_ZCL_ATTR_BINARY_INPUT_PRESENT_VALUE_ID);
-			sample_voltage(0);
+			sample_voltage(1);
 			door_update_uptime();
 			door_report_diagnostics();
 			if (!boot_is_img_confirmed()) {

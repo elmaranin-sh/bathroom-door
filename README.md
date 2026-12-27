@@ -6,7 +6,7 @@ Home Assistant can show the door state, battery voltage and estimated battery pe
 
 Firmware 1.1.7 enables the nRF52840 REG1 DC/DC converter to reduce current during radio activity. **Check the [E73 power circuit](docs/wiring.md#reg1-dcdc-requirements) before updating.** The module must have the REG1 filter fitted.
 
-The sensor polls its parent once a minute when idle. [Tap once before sending commands](docs/operation.md#send-commands-to-a-sleeping-sensor) or starting an update. Door changes still trigger immediate reports. [Transmit power](docs/operation.md#adjust-transmit-power-in-zha) defaults to 0 dBm.
+Firmware 1.1.8 and the updated ZHA quirk let you [change transmit power remotely](docs/operation.md#adjust-transmit-power-in-zha). Set it once in Home Assistant. The sensor accepts the queued change at the next door event or automatic hourly check-in. It keeps polling its parent once a minute when idle. [How receive windows work](docs/operation.md#send-commands-to-a-sleeping-sensor)
 
 - [Hardware and wiring](docs/wiring.md)
 - [Build, flash and update the firmware](docs/firmware.md)

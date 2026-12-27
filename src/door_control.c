@@ -13,12 +13,14 @@ LOG_MODULE_DECLARE(bath_door);
 #define SERVER ZB_ZCL_CLUSTER_SERVER_ROLE
 #define READ_REPORT (ZB_ZCL_ATTR_ACCESS_READ_ONLY | ZB_ZCL_ATTR_ACCESS_REPORTING)
 
-enum { TX_DBM, UPTIME_SECONDS, RESET_REASON };
+enum { TX_DBM, UPTIME_SECONDS, RESET_REASON, CHECK_IN };
 enum { POWER_OR_BROWNOUT, WATCHDOG, SOFTWARE, LOCKUP, PIN, OTHER, UNKNOWN };
 
 static zb_int8_t requested_dbm;
 static zb_uint32_t uptime;
 static zb_uint8_t reason = UNKNOWN;
+static zb_uint8_t check_in;
+static int64_t restore_guard_until;
 
 ZB_ZCL_START_DECLARE_ATTRIB_LIST(door_attrs)
 	ZB_ZCL_SET_MANUF_SPEC_ATTR_DESC(TX_DBM, ZB_ZCL_ATTR_TYPE_S8,
@@ -28,6 +30,8 @@ ZB_ZCL_START_DECLARE_ATTRIB_LIST(door_attrs)
 		READ_REPORT, DOOR_MANUFACTURER, &uptime)
 	ZB_ZCL_SET_MANUF_SPEC_ATTR_DESC(RESET_REASON, ZB_ZCL_ATTR_TYPE_8BIT_ENUM,
 		READ_REPORT, DOOR_MANUFACTURER, &reason)
+	ZB_ZCL_SET_MANUF_SPEC_ATTR_DESC(CHECK_IN, ZB_ZCL_ATTR_TYPE_U8,
+		ZB_ZCL_ATTR_ACCESS_READ_ONLY, DOOR_MANUFACTURER, &check_in)
 ZB_ZCL_FINISH_DECLARE_ATTRIB_LIST;
 
 static bool valid_power(int dbm)
@@ -48,6 +52,34 @@ void door_report_diagnostics(void)
 	for (int i = 0; i < DOOR_REPORT_COUNT; ++i) {
 		mark(i);
 	}
+}
+
+void door_check_in(enum door_window window)
+{
+	if (window == DOOR_RESTORE) {
+		/* A write triggered by either of the first two taps may still be in transit. */
+		restore_guard_until = k_uptime_get() + 15 * MSEC_PER_SEC;
+	}
+	check_in = window;
+
+	/* Use the existing diagnostic binding even after OTA, without requiring
+	 * a new Configure Reporting request to reach a sleeping device.
+	 */
+	zb_bufid_t buf = zb_buf_get_out();
+	if (buf == ZB_UNDEFINED_BUFFER) {
+		return;
+	}
+	zb_uint8_t *ptr = ZB_ZCL_START_PACKET(buf);
+	ZB_ZCL_CONSTRUCT_GENERAL_COMMAND_REQ_FRAME_CONTROL_A(ptr, ZB_ZCL_FRAME_DIRECTION_TO_CLI,
+		ZB_ZCL_MANUFACTURER_SPECIFIC, ZB_ZCL_DISABLE_DEFAULT_RESPONSE);
+	ZB_ZCL_CONSTRUCT_COMMAND_HEADER_EXT(ptr, ZB_ZCL_GET_SEQ_NUM(), ZB_TRUE,
+		DOOR_MANUFACTURER, ZB_ZCL_CMD_REPORT_ATTRIB);
+	ZB_ZCL_PACKET_PUT_DATA16_VAL(ptr, CHECK_IN);
+	ZB_ZCL_PACKET_PUT_DATA8(ptr, ZB_ZCL_ATTR_TYPE_U8);
+	ZB_ZCL_PACKET_PUT_DATA8(ptr, check_in);
+	zb_addr_u destination = {0};
+	ZB_ZCL_FINISH_N_SEND_PACKET(buf, ptr, destination, ZB_APS_ADDR_MODE_DST_ADDR_ENDP_NOT_PRESENT,
+		0, CONTACT_EP, ZB_AF_HA_PROFILE_ID, DOOR_CLUSTER, NULL);
 }
 
 void door_update_uptime(void)
@@ -206,7 +238,8 @@ void door_default_power(void)
 
 static zb_ret_t check_value(zb_uint16_t attr, zb_uint8_t ep, zb_uint8_t *value)
 {
-	if (attr == TX_DBM && (applying || !valid_power((zb_int8_t)*value))) {
+	if (attr == TX_DBM && (applying || !valid_power((zb_int8_t)*value) ||
+			       (*value != 0 && k_uptime_get() < restore_guard_until))) {
 		/* RET_OUT_OF_RANGE maps to a successful write in this ZBOSS version. */
 		return RET_ERROR;
 	}
