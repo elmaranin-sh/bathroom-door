@@ -1,5 +1,7 @@
 # Build, flash and update the firmware
 
+**Before flashing or updating to 1.1.7**, confirm the [REG1 filter and supply wiring](wiring.md#reg1-dcdc-requirements). This release targets the E73-2G4M08S1C with its onboard filter.
+
 ## Build
 
 Open an nRF Connect SDK **v3.4.2** terminal with the matching toolchain. Run the following commands from the repository root. A fresh checkout needs the pinned Nordic Zigbee add-on.
@@ -58,13 +60,13 @@ zha:
           url: https://raw.githubusercontent.com/elmaranin-sh/zigbee-ota-index/main/index.json
 ```
 
-Allow time for the sensor to query for updates. Open **Firmware** on the device page to install an available update. After it restarts, check **Installed firmware** and move the magnet to verify contact reports.
+Allow time for the sensor to query for updates. Open **Firmware** on the device page. On 1.1.6 or later, [tap once](operation.md#send-commands-to-a-sleeping-sensor) before starting the update. Keep power stable. After it restarts, check **Installed firmware** and move the magnet to verify both contact states. Keep the existing pairing, transmit power and 1.1.6 ZHA quirk. This update needs no reconfiguration.
 
 ### Test a local build
 
 For ZHA, copy `dist/zha-index.json` and the matching `.zigbee` file into `/config/zigbee_ota/`. Use `type: z2m_local` with `index_file: /config/zigbee_ota/zha-index.json` in place of the remote provider and URL above. Restart Home Assistant.
 
-For 1.1.6 the matching image is `FFF1-4244-01010600-BathDoor-E73.zigbee`. Install it from **Firmware** with stable power. If the running firmware is already 1.1.6 or newer, [tap once before starting an update](operation.md#send-commands-to-a-sleeping-sensor). Keep the existing pairing. To enable hourly uptime reports, [update the ZHA quirk and reconfigure](operation.md#set-up-zha-in-home-assistant). The OTA endpoint, image type and partition layout are unchanged.
+For 1.1.7 the matching image is `FFF1-4244-01010700-BathDoor-E73.zigbee`. Follow the update steps above. If you still use the older five-minute uptime interval, [update the ZHA quirk and reconfigure](operation.md#set-up-zha-in-home-assistant) to enable hourly reports. The OTA endpoint, image type and partition layout are unchanged.
 
 For Zigbee2MQTT, copy `dist/index.json` and its matching `.zigbee` file next to the Zigbee2MQTT configuration file. Keep the firmware filename intact and select that index on the device's OTA page.
 
@@ -77,6 +79,8 @@ After upgrading from 1.0, install the current converter, re-interview the device
 MCUboot uses a 448 KiB primary slot and a 444 KiB download slot in the module's 1 MiB flash. The extra 4 KiB sector supports image swapping. Both slots end before the Zigbee network data and download settings. A trial firmware confirms itself after joining the network. Before mounting the sensor, test an OTA upgrade to a higher version and verify the firmware ID, pairing, contact and voltage after reboot.
 
 ## Power and recovery
+
+The [board definition](../boards/ebyte/bath_door_e73/bath_door_e73.dts) selects REG1 DC/DC during startup in 1.1.7. An OTA upgrade retains the installed MCUboot and enables DC/DC when the new application starts. A full 1.1.7 SWD installation enables it in both images. REG0 remains disabled. See the [1.1.7 verification notes](verification-1.1.7.md) for the register checks and current measurement procedure.
 
 In 1.1.6 the application cancels the ZBOSS diagnostic alarm at startup following Nordic KRKNWK-22734. The application hardware watchdog remains enabled. See the [polling and current checks](verification-1.1.6.md) before estimating cell life.
 

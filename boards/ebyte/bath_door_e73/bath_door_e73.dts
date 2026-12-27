@@ -34,6 +34,11 @@
 	};
 };
 
+/* E73-2G4M08S1C has the REG1 LC filter. VDD and VDDH share the cell, bypassing REG0. */
+&reg1 {
+	regulator-initial-mode = <NRF5X_REG_MODE_DCDC>;
+};
+
 &adc {
 	status = "okay";
 	#address-cells = <1>;

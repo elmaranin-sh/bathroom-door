@@ -20,6 +20,12 @@ The SM351LT drives P0.17 directly. The button uses the internal pull-up on P0.22
 
 When testing without the SM351LT, hold pad 30 high through 47 kΩ to pad 19 and use a temporary switch to pad 21 to simulate a closed door. Remove the cell and temporary test wiring before fitting the sensor. A 330 Ω battery test resistor left between pads 19 and 30 could draw about 8 mA at 2.7 V when the magnet pulls the output low. This exceeds the [SM351LT absolute maximum output current of 5 mA](https://prod-edam.honeywell.com/content/dam/honeywell-edam/sps/siot/en-us/products/sensors/magnetic-sensors/omnipolar-position-sensor-ics/nanopower-series/documents/sps-siot-nanopower-series-datasheet-50095501-c-en-ciid-149711.pdf#page=3).
 
+## REG1 DC/DC requirements
+
+Firmware 1.1.7 enables the nRF52840 REG1 DC/DC converter. The [E73-2G4M08S1C v2.4 schematic](E73-2G4M08S1C_UserManual_EN_v2.4.pdf#page=9) shows L1 and L2 on the module between DCC and DEC4. Confirm that your module revision includes this filter before installing 1.1.7. If the parts are missing or the module is unverified, stay on 1.1.6. [Nordic warns](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/power.html) that enabling DC/DC without the filter can prevent operation and debug access.
+
+Keep pads 19 and 23 connected to the same cell. This bypasses REG0. Leave pad 25 (DCCH) unconnected. Keep the supply bypass capacitors in place. The 100 µF capacitor across the supply helps with transients and cannot replace the REG1 filter.
+
 ## SWD programming header
 
 | Probe signal | E73 connection |
