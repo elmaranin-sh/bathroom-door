@@ -70,7 +70,7 @@ For deferred control, [install the matching ZHA quirk](operation.md#set-up-zha-i
 
 For ZHA, copy `dist/zha-index.json` and the matching `.zigbee` file into `/config/zigbee_ota/`. Use `type: z2m_local` with `index_file: /config/zigbee_ota/zha-index.json` in place of the remote provider and URL above. Restart Home Assistant.
 
-For 1.1.8 the matching image is `FFF1-4244-01010800-BathDoor-E73.zigbee`. Follow the update steps above and the [deferred control checks](verification-1.1.8.md). The OTA endpoint, image type and partition layout are unchanged.
+For 1.1.9 the matching image is `FFF1-4244-01010900-BathDoor-E73.zigbee`. Follow the update steps above and the [battery sampling checks](verification-1.1.9.md). Keep the 1.1.8 ZHA quirk and reporting configuration. The OTA endpoint, image type and partition layout are unchanged.
 
 For Zigbee2MQTT, copy `dist/index.json` and its matching `.zigbee` file next to the Zigbee2MQTT configuration file. Keep the firmware filename intact and select that index on the device's OTA page.
 

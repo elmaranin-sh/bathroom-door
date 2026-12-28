@@ -22,6 +22,8 @@ LOG_MODULE_REGISTER(bath_door);
 #define ACTIVE_POLL_MS (2 * MSEC_PER_SEC)
 #define ACTIVE_WINDOW_MS (2 * MSEC_PER_MIN)
 #define REPLY_WINDOW_MS (8 * MSEC_PER_SEC)
+#define VOLTAGE_SETTLE_MS (5 * MSEC_PER_SEC)
+#define VOLTAGE_SAMPLES 8
 
 BUILD_ASSERT(ZB_MILLISECONDS_TO_BEACON_INTERVAL(30 * MSEC_PER_MIN) < ZB_HALF_MAX_TIME_VAL);
 
@@ -209,38 +211,84 @@ static void contact_changed(const struct device *dev, struct gpio_callback *cb, 
 	k_work_reschedule(&contact_work, K_MSEC(10));
 }
 
-static void queue_voltage(struct k_work *work);
-static K_WORK_DELAYABLE_DEFINE(voltage_work, queue_voltage);
-
-static void sample_voltage(zb_cb_param_t after_join)
+static bool read_voltage(zb_uint8_t *value)
 {
-	if (!ZB_JOINED()) {
-		return;
-	}
-	/* Reuse the hourly sample even if the ADC fails. Joins already signalled. */
-	if (!after_join && disconnected_at < 0 && !resetting) {
-		open_poll_window(REPLY_WINDOW_MS);
-		door_check_in(DOOR_REPLY);
+	int16_t raw[VOLTAGE_SAMPLES];
+	const struct adc_sequence_options options = {
+		.extra_samplings = ARRAY_SIZE(raw) - 1,
+	};
+	struct adc_sequence seq = {
+		.options = &options,
+		.buffer = raw,
+		.buffer_size = sizeof(raw),
+	};
+
+	if (adc_sequence_init_dt(&supply, &seq) != 0 || adc_read_dt(&supply, &seq) != 0) {
+		return false;
 	}
 
-	int16_t raw;
-	struct adc_sequence seq = {.buffer = &raw, .buffer_size = sizeof(raw)};
-
-	if (adc_sequence_init_dt(&supply, &seq) == 0 && adc_read_dt(&supply, &seq) == 0) {
-		int32_t mv = raw;
-		if (adc_raw_to_millivolts_dt(&supply, &mv) == 0 && mv > 0) {
-			zb_uint8_t value = DIV_ROUND_CLOSEST(mv, 100);
-			ZB_ZCL_SET_ATTRIBUTE(CONTACT_EP, ZB_ZCL_CLUSTER_ID_POWER_CONFIG, SERVER,
-				ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &value, ZB_FALSE);
+	/* Sort the short burst in place. Round to Zigbee units only after filtering. */
+	for (size_t i = 1; i < ARRAY_SIZE(raw); i++) {
+		int16_t sample = raw[i];
+		size_t j = i;
+		while (j > 0 && raw[j - 1] > sample) {
+			raw[j] = raw[j - 1];
+			j--;
 		}
+		raw[j] = sample;
 	}
-	k_work_reschedule(&voltage_work, K_HOURS(1));
+
+	const size_t mid = ARRAY_SIZE(raw) / 2;
+	int32_t mv = DIV_ROUND_CLOSEST(raw[mid - 1] + raw[mid], 2);
+	if (adc_raw_to_millivolts_dt(&supply, &mv) != 0 || mv <= 0) {
+		return false;
+	}
+	*value = DIV_ROUND_CLOSEST(mv, 100);
+	return true;
 }
 
-static void queue_voltage(struct k_work *work)
+static bool voltage_pending;
+static int64_t voltage_ready_at;
+
+/* The stack can still poll autonomously. Avoid our own fast-poll windows
+ * and let the supply recover before sampling on a subsequent health tick.
+ */
+static void refresh_voltage_if_idle(void)
 {
-	if (zigbee_schedule_callback(sample_voltage, 0) != RET_OK) {
-		k_work_reschedule(&voltage_work, K_MSEC(50));
+	if (!voltage_pending || active_poll_until || k_uptime_get() < voltage_ready_at ||
+	    !ZB_JOINED() || disconnected_at >= 0 || resetting || door_power_pending()) {
+		return;
+	}
+
+	voltage_pending = false;
+	zb_uint8_t value;
+	if (read_voltage(&value)) {
+		ZB_ZCL_SET_ATTRIBUTE(CONTACT_EP, ZB_ZCL_CLUSTER_ID_POWER_CONFIG, SERVER,
+			ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &value, ZB_FALSE);
+	}
+}
+
+static void queue_check_in(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(check_in_work, queue_check_in);
+
+static void hourly_check_in(zb_cb_param_t unused)
+{
+	if (!ZB_JOINED() || disconnected_at >= 0 || resetting) {
+		return;
+	}
+
+	voltage_pending = true;
+	refresh_voltage_if_idle();
+	/* A busy radio or ADC error must never delay a queued HA command. */
+	open_poll_window(REPLY_WINDOW_MS);
+	door_check_in(DOOR_REPLY);
+	k_work_reschedule(&check_in_work, K_HOURS(1));
+}
+
+static void queue_check_in(struct k_work *work)
+{
+	if (zigbee_schedule_callback(hourly_check_in, 0) != RET_OK) {
+		k_work_reschedule(&check_in_work, K_MSEC(50));
 	}
 }
 
@@ -259,8 +307,10 @@ static void health_check(zb_cb_param_t unused)
 		active_poll_until = 0;
 		if (ZB_JOINED()) {
 			zb_zdo_pim_set_long_poll_interval(IDLE_POLL_MS);
+			voltage_ready_at = k_uptime_get() + VOLTAGE_SETTLE_MS;
 		}
 	}
+	refresh_voltage_if_idle();
 	door_update_uptime();
 	/* A missing TX completion can strand a write even with a live scheduler. */
 	if (!door_power_pending()) {
@@ -417,7 +467,8 @@ void zboss_signal_handler(zb_cb_param_t param)
 		}
 		stop_retries();
 		zigbee_network_rejoin_abort();
-		k_work_cancel_delayable(&voltage_work);
+		voltage_pending = false;
+		k_work_cancel_delayable(&check_in_work);
 	} else if ((left || failed) && !resetting && !wait_for_pairing &&
 		   !deferred_start && !zb_bdb_is_factory_new()) {
 		/* The default handler would start a second, time-limited retry loop.
@@ -439,7 +490,8 @@ void zboss_signal_handler(zb_cb_param_t param)
 			/* The contact may have changed while reports could not be delivered. */
 			zb_zcl_mark_attr_for_reporting(CONTACT_EP, ZB_ZCL_CLUSTER_ID_BINARY_INPUT,
 						       SERVER, ZB_ZCL_ATTR_BINARY_INPUT_PRESENT_VALUE_ID);
-			sample_voltage(1);
+			voltage_pending = true;
+			k_work_reschedule(&check_in_work, K_HOURS(1));
 			door_update_uptime();
 			door_report_diagnostics();
 			if (!boot_is_img_confirmed()) {
@@ -498,6 +550,8 @@ int main(void)
 		}
 		k_sleep(K_SECONDS(1 << attempt));
 	}
+	/* Seed the attribute before commissioning or saved-network rejoin. */
+	read_voltage(&battery_voltage);
 	BUILD_ASSERT(sizeof(CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION) <= sizeof(firmware));
 	ZB_ZCL_SET_STRING_VAL(firmware, CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION,
 			      sizeof(CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION) - 1);

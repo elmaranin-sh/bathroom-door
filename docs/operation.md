@@ -4,11 +4,11 @@ Choose the integration that manages your Zigbee network. Both use the same firmw
 
 ## Send commands to a sleeping sensor
 
-**For transmit power, set the value in ZHA and leave the sensor alone.** With firmware 1.1.8 and the [updated quirk](../zha/bath_door.py), the next door change or automatic hourly check-in triggers delivery. The sensor can stay behind a closed door. A missed check-in or a lost link can delay delivery.
+**For transmit power, set the value in ZHA and leave the sensor alone.** With firmware 1.1.8 or later and the [updated quirk](../zha/bath_door.py), the next door change or automatic hourly check-in triggers delivery. The sensor can stay behind a closed door. A missed check-in or a lost link can delay delivery.
 
-The sensor polls its Zigbee parent every 60 seconds when idle. The parent can discard a command before that poll. These polls are invisible to the HA queue. Door changes still trigger immediate reporting after 10 ms of debounce. The sensor also sends a check-in when it takes the hourly battery sample, even if voltage and contact are unchanged.
+The sensor polls its Zigbee parent every 60 seconds when idle. The parent can discard a command before that poll. These polls are invisible to the HA queue. Door changes still trigger immediate reporting after 10 ms of debounce. The hourly check-in runs even if the battery measurement is delayed or fails.
 
-For a **live read**, **Reconfigure** or **OTA**, have the HA action ready and start it immediately after opening or closing the door. These actions run directly and can time out. On 1.1.8 a door change or hourly check-in switches polling to every two seconds for at least eight seconds. Joining or reconnecting opens a two-minute window. Incoming OTA traffic extends it. The next 15-second health check after expiry restores idle polling.
+For a **live read**, **Reconfigure** or **OTA**, have the HA action ready and start it immediately after opening or closing the door. These actions run directly and can time out. On 1.1.8 or later a door change or hourly check-in switches polling to every two seconds for at least eight seconds. Joining or reconnecting opens a two-minute window. Incoming OTA traffic extends it. The next 15-second health check after expiry restores idle polling.
 
 A short button tap is an emergency way to open a two-minute window or [retry during an outage](#recover-after-a-network-outage). Holding for five seconds resets pairing.
 
@@ -22,7 +22,7 @@ A short button tap is an emergency way to open a two-minute window or [retry dur
      custom_quirks_path: /config/custom_zha_quirks
    ```
 
-3. Restart Home Assistant and [upgrade the paired sensor to 1.1.8](firmware.md#update-over-zigbee). If ZHA already gets hourly uptime and door reports, keep the current pairing and configuration. If these reports are missing or uptime still reports every five minutes, open the device page and select **Reconfigure** immediately after a door change. This binds the diagnostic cluster and applies hourly reporting.
+3. Restart Home Assistant and [upgrade the paired sensor to 1.1.8 or later](firmware.md#update-over-zigbee). If ZHA already gets hourly uptime and door reports, keep the current pairing and configuration. If these reports are missing or uptime still reports every five minutes, open the device page and select **Reconfigure** immediately after a door change. This binds the diagnostic cluster and applies hourly reporting.
 4. For a new sensor, start adding a device in ZHA, insert the battery and briefly tap the button. If the sensor is still paired to a different Zigbee network, [reset it](#factory-reset) before the short tap.
 
 The v2 quirk matches manufacturer `DIY` and model `BathDoor-E73`. Check that the door entity shows **Closed** with the magnet nearby and **Open** when it moves away.
@@ -33,13 +33,19 @@ The current quirk checks the OTA client's **installed** version when the diagnos
 
 The battery and voltage entities share one voltage report. ZHA estimates charge linearly from 0% at 2000 mV to 100% at 3000 mV. Each 100 mV step changes the estimate by 10 percentage points. Readings outside that range stay at 0% or 100%.
 
-Voltage shows the measured supply in 100 mV steps. To check the last sample, open **Manage Zigbee device** and read `battery_voltage` (0x0020) in the Power Configuration cluster on endpoint 1. A value of `33` means 3300 mV. Reading this attribute returns the stored sample. The sensor measures again on reconnect and once an hour.
+Voltage shows the measured supply in 100 mV steps. To check the last sample, open **Manage Zigbee device** and read `battery_voltage` (0x0020) in the Power Configuration cluster on endpoint 1. A value of `33` means 3300 mV. Reading this attribute returns the stored sample. ZHA requests a report on a 100 mV change with a one-minute minimum interval and a six-hour maximum interval. The HA graph can stay flat across several hourly samples.
+
+### Battery sampling in 1.1.9
+
+The firmware measures VDD before starting Zigbee and refreshes it after joining or reconnecting. Once an hour it normally samples before opening the receive window and sending the check-in. Each measurement uses the median of eight consecutive ADC readings, rounded to the nearest 100 mV. An ADC error leaves the previous value in place.
+
+During fast polling or a transmit power change, the firmware defers the reading to a regular 15-second health check. It allows at least five seconds after returning to idle polling. This avoids measuring during known activity without adding a separate wake timer. Background traffic can still overlap the measurement, and a sustained voltage drop can affect the entire burst. Values near a rounding boundary can still alternate between adjacent steps.
 
 Tested offline with ZHA 2.5.2, zigpy 2.5.2 and zha-quirks 2.5.1. The quirk requires `QuirkBuilder.adds_entity` and `QuirkBuilder.replaces_entity`.
 
 ## Adjust transmit power in ZHA
 
-Use the [setup steps above](#set-up-zha-in-home-assistant). Firmware 1.1.5–1.1.7 has a best-effort immediate write path when the quirk recognizes the old build. Reliable scheduled receive windows require 1.1.8. The quirk supplies the control cluster even for cached 1.1.4 interviews.
+Use the [setup steps above](#set-up-zha-in-home-assistant). Firmware 1.1.5–1.1.7 has a best-effort immediate write path when the quirk recognizes the old build. Scheduled receive windows require 1.1.8 or later. The quirk supplies the control cluster even for cached 1.1.4 interviews.
 
 On the ZHA device page, open **Configuration → Transmit power**. Choose **−8, −4, 0, +4 or +8 dBm**. The first boot defaults to **0 dBm**. Start there, then try −4 dBm while checking both open and close reports at the installed location. A weaker link may require more retries. The setting controls only the E73 transmitter. It leaves the coordinator and receiver unchanged.
 
@@ -110,7 +116,7 @@ You can leave **Permit join** off. A factory-new or reset sensor still requires 
 
 Home Assistant shows the **Contact** entity as **Open** (`on`) when Zigbee2MQTT reports `contact: false`, and **Closed** (`off`) when it reports `contact: true`.
 
-Endpoint 1 serves Basic, Binary Input, Power Configuration and, from 1.1.5, the custom control cluster. The Zigbee2MQTT converter exposes contact, voltage and battery only. Endpoint 2 handles firmware updates. The firmware reads the contact at startup and when its input changes. It samples VDD on joining or reconnecting and once an hour while connected. Zigbee reports BatteryVoltage (cluster 0x0001, attribute 0x0020) in tenths of a volt. The converter requests reports for a one-step change, with a six-hour maximum interval for an unchanged reading.
+Endpoint 1 serves Basic, Binary Input, Power Configuration and, from 1.1.5, the custom control cluster. The Zigbee2MQTT converter exposes contact, voltage and battery only. Endpoint 2 handles firmware updates. The firmware reads the contact at startup and when its input changes. Both integrations use the same [battery samples](#battery-sampling-in-119). Zigbee reports BatteryVoltage (cluster 0x0001, attribute 0x0020) in tenths of a volt. The converter requests reports for a one-step change, with a six-hour maximum interval for an unchanged reading.
 
 ## Factory reset
 
